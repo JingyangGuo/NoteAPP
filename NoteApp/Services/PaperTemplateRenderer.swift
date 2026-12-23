@@ -44,15 +44,28 @@ public enum PaperTemplateRenderer {
         context.scaleBy(x: 1.0, y: -1.0)
 
         let localRect = CGRect(origin: .zero, size: rect.size)
-        let transform = pdfPage.drawingTransform(
-            .cropBox,
-            rect: localRect,
-            rotate: 0,
-            preserveAspectRatio: true
-        )
-        context.concatenate(transform)
         context.interpolationQuality = .high
-        pdfPage.draw(with: .cropBox, to: context)
+
+        if let cgPage = pdfPage.pageRef {
+            let transform = cgPage.getDrawingTransform(
+                .cropBox,
+                rect: localRect,
+                rotate: 0,
+                preserveAspectRatio: true
+            )
+            context.concatenate(transform)
+            context.drawPDFPage(cgPage)
+        } else {
+            let pageBounds = pdfPage.bounds(for: .cropBox)
+            if pageBounds.width > 0 && pageBounds.height > 0 {
+                let scale = min(localRect.width / pageBounds.width, localRect.height / pageBounds.height)
+                let offsetX = (localRect.width - pageBounds.width * scale) * 0.5
+                let offsetY = (localRect.height - pageBounds.height * scale) * 0.5
+                context.translateBy(x: offsetX, y: offsetY)
+                context.scaleBy(x: scale, y: scale)
+            }
+            pdfPage.draw(with: .cropBox, to: context)
+        }
     }
 
     /// Draws any of the 5 built-in stationery paper templates directly with vector precision.
