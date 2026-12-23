@@ -1,0 +1,1146 @@
+import SwiftUI
+import SwiftData
+import UIKit
+
+// MARK: - Library Navigation & Display State
+
+public enum LibrarySection: Hashable, Sendable {
+    case allDocuments
+    case favorites
+    case recents
+    case folder(UUID)
+}
+
+public enum LibrarySortOption: String, CaseIterable, Identifiable, Sendable {
+    case updatedDescending = "最近修改"
+    case openedDescending = "最近打开"
+    case titleAscending = "名称 A-Z"
+    case createdDescending = "创建时间"
+
+    public var id: String { rawValue }
+}
+
+public enum LibraryLayoutMode: String, CaseIterable, Identifiable, Sendable {
+    case grid
+    case list
+
+    public var id: String { rawValue }
+}
+
+private enum LibrarySheet: Identifiable {
+    case createNotebook(folder: NoteFolder?)
+    case editNotebook(Notebook)
+    case moveNotebook(Notebook)
+    case createFolder(parent: NoteFolder?)
+    case editFolder(NoteFolder)
+
+    var id: String {
+        switch self {
+        case .createNotebook(let folder): return "createNotebook-\(folder?.id.uuidString ?? "root")"
+        case .editNotebook(let nb): return "editNotebook-\(nb.id.uuidString)"
+        case .moveNotebook(let nb): return "moveNotebook-\(nb.id.uuidString)"
+        case .createFolder(let parent): return "createFolder-\(parent?.id.uuidString ?? "root")"
+        case .editFolder(let folder): return "editFolder-\(folder.id.uuidString)"
+        }
+    }
+}
+
+// MARK: - Library Root View
+
+/// GoodNotes-inspired multi-level iPadOS bookshelf with recursive folder sidebar,
+/// breadcrumb bar, live search, sorting, grid/list layout, and full disk-synchronized CRUD.
+public struct LibraryRootView: View {
+    @Environment(\.modelContext) private var modelContext
+
+    @Query(sort: \NoteFolder.sortOrder) private var allFolders: [NoteFolder]
+    @Query(sort: \Notebook.updatedAt, order: .reverse) private var allNotebooks: [Notebook]
+
+    public let onOpenNotebook: (Notebook) -> Void
+
+    @State private var selectedSection: LibrarySection = .allDocuments
+    @State private var searchText: String = ""
+    @State private var sortOption: LibrarySortOption = .updatedDescending
+    @State private var layoutMode: LibraryLayoutMode = .grid
+    @State private var activeSheet: LibrarySheet?
+    @State private var notebookPendingDelete: Notebook?
+    @State private var folderPendingDelete: NoteFolder?
+    @State private var storageSummaryText: String = ""
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+
+    public init(onOpenNotebook: @escaping (Notebook) -> Void) {
+        self.onOpenNotebook = onOpenNotebook
+    }
+
+    // MARK: - Derived Collections
+
+    private var rootFolders: [NoteFolder] {
+        allFolders
+            .filter { $0.parentFolder == nil }
+            .sorted { lhs, rhs in
+                if lhs.sortOrder != rhs.sortOrder { return lhs.sortOrder < rhs.sortOrder }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+    }
+
+    private var currentFolder: NoteFolder? {
+        guard case .folder(let folderID) = selectedSection else { return nil }
+        return allFolders.first { $0.id == folderID }
+    }
+
+    private var visibleFolders: [NoteFolder] {
+        let base: [NoteFolder]
+        switch selectedSection {
+        case .allDocuments:
+            base = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? rootFolders
+                : allFolders
+        case .folder(let id):
+            if let folder = allFolders.first(where: { $0.id == id }) {
+                base = folder.sortedSubfolders
+            } else {
+                base = []
+            }
+        case .favorites, .recents:
+            base = []
+        }
+
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return base }
+        return base.filter { $0.name.localizedCaseInsensitiveContains(query) }
+    }
+
+    private var visibleNotebooks: [Notebook] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base: [Notebook]
+
+        switch selectedSection {
+        case .allDocuments:
+            base = query.isEmpty
+                ? allNotebooks.filter { $0.folder == nil }
+                : allNotebooks
+        case .favorites:
+            base = allNotebooks.filter(\.isFavorite)
+        case .recents:
+            base = allNotebooks.sorted { $0.lastOpenedAt > $1.lastOpenedAt }
+        case .folder(let id):
+            if let folder = allFolders.first(where: { $0.id == id }) {
+                base = folder.notebooks
+            } else {
+                base = []
+            }
+        }
+
+        let filtered = query.isEmpty
+            ? base
+            : base.filter { nb in
+                nb.title.localizedCaseInsensitiveContains(query)
+                    || nb.pages.contains(where: { $0.title.localizedCaseInsensitiveContains(query) })
+            }
+
+        if selectedSection == .recents {
+            return filtered.sorted { $0.lastOpenedAt > $1.lastOpenedAt }
+        }
+
+        switch sortOption {
+        case .updatedDescending:
+            return filtered.sorted { $0.updatedAt > $1.updatedAt }
+        case .openedDescending:
+            return filtered.sorted { $0.lastOpenedAt > $1.lastOpenedAt }
+        case .titleAscending:
+            return filtered.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        case .createdDescending:
+            return filtered.sorted { $0.createdAt > $1.createdAt }
+        }
+    }
+
+    private var navigationTitleText: String {
+        switch selectedSection {
+        case .allDocuments: return "全部文档"
+        case .favorites: return "星标收藏"
+        case .recents: return "最近打开"
+        case .folder: return currentFolder?.name ?? "文件夹"
+        }
+    }
+
+    // MARK: - Body
+
+    public var body: some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            sidebarContent
+                .navigationTitle("书架目录")
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            activeSheet = .createFolder(parent: currentFolder)
+                        } label: {
+                            Label("新建文件夹", systemImage: "folder.badge.plus")
+                        }
+                    }
+                }
+        } detail: {
+            detailShelfContent
+                .navigationTitle(navigationTitleText)
+                .navigationBarTitleDisplayMode(.large)
+                .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索笔记本、文件夹或页面标题")
+                .toolbar {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        layoutToggleButton
+                        sortMenu
+                        createActionMenu
+                    }
+                }
+        }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .createNotebook(let folder):
+                CreateNotebookSheet(destinationFolder: folder) { created in
+                    refreshStorageSize()
+                    openNotebook(created)
+                }
+            case .editNotebook(let notebook):
+                CreateNotebookSheet(editingNotebook: notebook) { _ in
+                    refreshStorageSize()
+                }
+            case .moveNotebook(let notebook):
+                MoveNotebookFolderSheet(notebook: notebook, allFolders: allFolders)
+            case .createFolder(let parent):
+                FolderEditorSheet(parentFolder: parent)
+            case .editFolder(let folder):
+                FolderEditorSheet(editingFolder: folder)
+            }
+        }
+        .alert(
+            "删除笔记本？",
+            isPresented: Binding(
+                get: { notebookPendingDelete != nil },
+                set: { if !$0 { notebookPendingDelete = nil } }
+            ),
+            presenting: notebookPendingDelete
+        ) { notebook in
+            Button("取消", role: .cancel) { notebookPendingDelete = nil }
+            Button("永久删除", role: .destructive) {
+                deleteNotebook(notebook)
+                notebookPendingDelete = nil
+            }
+        } message: { notebook in
+            Text("将永久删除《\(notebook.title)》及其全部 \(notebook.pageCount) 页手写笔迹、学习胶带和媒体文件，操作不可撤销。")
+        }
+        .alert(
+            "删除文件夹？",
+            isPresented: Binding(
+                get: { folderPendingDelete != nil },
+                set: { if !$0 { folderPendingDelete = nil } }
+            ),
+            presenting: folderPendingDelete
+        ) { folder in
+            Button("取消", role: .cancel) { folderPendingDelete = nil }
+            Button("全部删除", role: .destructive) {
+                deleteFolder(folder)
+                folderPendingDelete = nil
+            }
+        } message: { folder in
+            Text("将删除文件夹「\(folder.name)」以及其中包含的全部子文件夹与 \(folder.totalNotebookCount) 本笔记本，操作不可撤销。")
+        }
+        .onAppear {
+            NoteDataContainer.seedInitialNotebookIfNeeded(in: modelContext)
+            refreshStorageSize()
+        }
+    }
+
+    // MARK: - Sidebar
+
+    private var sidebarContent: some View {
+        List {
+            Section("快捷视图") {
+                sidebarSmartRow(
+                    title: "全部文档",
+                    symbol: "books.vertical.fill",
+                    tint: .accentColor,
+                    badge: allNotebooks.count,
+                    section: .allDocuments
+                )
+                sidebarSmartRow(
+                    title: "星标收藏",
+                    symbol: "star.fill",
+                    tint: .orange,
+                    badge: allNotebooks.filter(\.isFavorite).count,
+                    section: .favorites
+                )
+                sidebarSmartRow(
+                    title: "最近打开",
+                    symbol: "clock.fill",
+                    tint: .teal,
+                    badge: min(allNotebooks.count, 12),
+                    section: .recents
+                )
+            }
+
+            Section {
+                if rootFolders.isEmpty {
+                    Button {
+                        activeSheet = .createFolder(parent: nil)
+                    } label: {
+                        Label("创建第一个文件夹", systemImage: "folder.badge.plus")
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    ForEach(rootFolders) { folder in
+                        SidebarFolderTreeRow(
+                            folder: folder,
+                            depth: 0,
+                            selectedSection: $selectedSection,
+                            onCreateSubfolder: { target in
+                                activeSheet = .createFolder(parent: target)
+                            },
+                            onCreateNotebook: { target in
+                                activeSheet = .createNotebook(folder: target)
+                            },
+                            onEditFolder: { target in
+                                activeSheet = .editFolder(target)
+                            },
+                            onDeleteFolder: { target in
+                                folderPendingDelete = target
+                            }
+                        )
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("文件夹")
+                    Spacer()
+                    Text("\(allFolders.count)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("本地存储") {
+                HStack(spacing: 10) {
+                    Image(systemName: "internaldrive.fill")
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("本机离线库")
+                            .font(.subheadline.weight(.medium))
+                        Text(storageSummaryText.isEmpty ? "正在计算…" : "已占用 \(storageSummaryText)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        refreshStorageSize()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
+    private func sidebarSmartRow(
+        title: String,
+        symbol: String,
+        tint: Color,
+        badge: Int,
+        section: LibrarySection
+    ) -> some View {
+        let isSelected = (selectedSection == section)
+        return Button {
+            selectedSection = section
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: symbol)
+                    .font(.body)
+                    .foregroundStyle(isSelected ? .white : tint)
+                    .frame(width: 22)
+                Text(title)
+                    .font(.body.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? .white : .primary)
+                Spacer()
+                if badge > 0 {
+                    Text("\(badge)")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(isSelected ? .white.opacity(0.9) : .secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule()
+                                .fill(isSelected ? Color.white.opacity(0.22) : Color.secondary.opacity(0.14))
+                        )
+                }
+            }
+            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isSelected ? Color.accentColor : Color.clear)
+                .padding(.horizontal, 4)
+        )
+    }
+
+    // MARK: - Detail Shelf
+
+    private var detailShelfContent: some View {
+        VStack(spacing: 0) {
+            if let folder = currentFolder {
+                breadcrumbBar(for: folder)
+                Divider()
+            }
+
+            if visibleFolders.isEmpty && visibleNotebooks.isEmpty {
+                emptyShelfPlaceholder
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 26) {
+                        if !visibleFolders.isEmpty {
+                            foldersSectionView
+                        }
+                        notebooksSectionView
+                    }
+                    .padding(24)
+                }
+                .background(Color(uiColor: .systemGroupedBackground))
+            }
+        }
+    }
+
+    private func breadcrumbBar(for folder: NoteFolder) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Button {
+                    selectedSection = .allDocuments
+                } label: {
+                    Label("全部文档", systemImage: "house.fill")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+
+                ForEach(folder.breadcrumbPath) { node in
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+
+                    Button {
+                        selectedSection = .folder(node.id)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: node.iconName)
+                                .font(.caption)
+                                .foregroundStyle(Color(hex: node.colorHex))
+                            Text(node.name)
+                                .font(.subheadline.weight(node.id == folder.id ? .semibold : .regular))
+                                .foregroundStyle(node.id == folder.id ? .primary : .secondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(node.id == folder.id ? Color(hex: node.colorHex).opacity(0.14) : Color.clear)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 10)
+        }
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+    }
+
+    @ViewBuilder
+    private var foldersSectionView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("文件夹")
+                .font(.headline)
+                .foregroundStyle(.secondary)
+
+            if layoutMode == .grid {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 220), spacing: 18)], spacing: 18) {
+                    ForEach(visibleFolders) { folder in
+                        folderGridCard(folder)
+                    }
+                }
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(visibleFolders) { folder in
+                        folderListRow(folder)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var notebooksSectionView: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(selectedSection == .allDocuments && searchText.isEmpty ? "笔记本" : "文档 (\(visibleNotebooks.count))")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+
+            if layoutMode == .grid {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 168, maximum: 210), spacing: 22)], spacing: 26) {
+                    if searchText.isEmpty && (selectedSection == .allDocuments || currentFolder != nil) {
+                        newNotebookTileCard
+                    }
+                    ForEach(visibleNotebooks) { notebook in
+                        notebookGridCard(notebook)
+                    }
+                }
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(visibleNotebooks) { notebook in
+                        notebookListRow(notebook)
+                    }
+                }
+            }
+        }
+    }
+
+    private var newNotebookTileCard: some View {
+        Button {
+            activeSheet = .createNotebook(folder: currentFolder)
+        } label: {
+            VStack(spacing: 10) {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        Color.accentColor.opacity(0.45),
+                        style: StrokeStyle(lineWidth: 1.8, dash: [7, 5])
+                    )
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.05))
+                    )
+                    .aspectRatio(0.74, contentMode: .fit)
+                    .overlay {
+                        VStack(spacing: 10) {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 36))
+                                .foregroundStyle(Color.accentColor)
+                            Text("新建笔记本")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+
+                VStack(spacing: 2) {
+                    Text("自定义封面与模板")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Text("支持康奈尔 / 方格 / 点阵")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func folderGridCard(_ folder: NoteFolder) -> some View {
+        Button {
+            selectedSection = .folder(folder.id)
+        } label: {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color(hex: folder.colorHex).opacity(0.16))
+                        .frame(width: 50, height: 50)
+                    Image(systemName: folder.iconName)
+                        .font(.title2)
+                        .foregroundStyle(Color(hex: folder.colorHex))
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(folder.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("\(folder.totalNotebookCount) 本笔记 · \(folder.subfolders.count) 子目录")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                    .shadow(color: Color.black.opacity(0.05), radius: 5, x: 0, y: 2)
+            )
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            folderContextMenu(folder)
+        }
+    }
+
+    private func folderListRow(_ folder: NoteFolder) -> some View {
+        Button {
+            selectedSection = .folder(folder.id)
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: folder.iconName)
+                    .font(.title3)
+                    .foregroundStyle(Color(hex: folder.colorHex))
+                    .frame(width: 34, height: 34)
+                    .background(Color(hex: folder.colorHex).opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                Text(folder.name)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text("\(folder.totalNotebookCount) 本笔记")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            folderContextMenu(folder)
+        }
+    }
+
+    private func notebookGridCard(_ notebook: Notebook) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                openNotebook(notebook)
+            } label: {
+                NotebookCoverView(notebook: notebook)
+            }
+            .buttonStyle(.plain)
+
+            HStack(alignment: .top, spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(notebook.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(notebook.updatedAt.formatted(date: .abbreviated, time: .shortened))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 0)
+
+                Menu {
+                    notebookContextMenu(notebook)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+        .contextMenu {
+            notebookContextMenu(notebook)
+        }
+    }
+
+    private func notebookListRow(_ notebook: Notebook) -> some View {
+        HStack(spacing: 14) {
+            Button {
+                openNotebook(notebook)
+            } label: {
+                HStack(spacing: 14) {
+                    NotebookCoverView(notebook: notebook, showsBadges: false)
+                        .frame(width: 48)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(notebook.title)
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            if notebook.isFavorite {
+                                Image(systemName: "star.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+
+                        HStack(spacing: 10) {
+                            Label("\(notebook.pageCount) 页", systemImage: "doc.on.doc")
+                            Label(notebook.defaultPaperTemplate.displayName, systemImage: notebook.defaultPaperTemplate.symbolName)
+                            if let folder = notebook.folder {
+                                Label(folder.name, systemImage: folder.iconName)
+                                    .foregroundStyle(Color(hex: folder.colorHex))
+                            }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Text(notebook.updatedAt.formatted(date: .abbreviated, time: .shortened))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                notebookContextMenu(notebook)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .padding(6)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        .contextMenu {
+            notebookContextMenu(notebook)
+        }
+    }
+
+    private var emptyShelfPlaceholder: some View {
+        ContentUnavailableView {
+            Label(
+                searchText.isEmpty ? "这里还没有笔记本" : "未找到匹配文档",
+                systemImage: searchText.isEmpty ? "book.closed" : "magnifyingglass"
+            )
+        } description: {
+            Text(
+                searchText.isEmpty
+                    ? "点击下方按钮创建一个专属笔记本，或建立多级文件夹归类学习资料。"
+                    : "尝试更换关键词，或切换至「全部文档」重新搜索。"
+            )
+        } actions: {
+            if searchText.isEmpty {
+                HStack(spacing: 12) {
+                    Button {
+                        activeSheet = .createNotebook(folder: currentFolder)
+                    } label: {
+                        Label("新建笔记本", systemImage: "plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    if selectedSection == .allDocuments || currentFolder != nil {
+                        Button {
+                            activeSheet = .createFolder(parent: currentFolder)
+                        } label: {
+                            Label("新建文件夹", systemImage: "folder.badge.plus")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: .systemGroupedBackground))
+    }
+
+    // MARK: - Toolbar Controls
+
+    private var layoutToggleButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                layoutMode = (layoutMode == .grid) ? .list : .grid
+            }
+        } label: {
+            Image(systemName: layoutMode == .grid ? "list.bullet" : "square.grid.2x2")
+        }
+        .help(layoutMode == .grid ? "切换为列表视图" : "切换为书架网格视图")
+    }
+
+    private var sortMenu: some View {
+        Menu {
+            Picker("排序方式", selection: $sortOption) {
+                ForEach(LibrarySortOption.allCases) { option in
+                    Text(option.rawValue).tag(option)
+                }
+            }
+        } label: {
+            Label("排序", systemImage: "arrow.up.arrow.down")
+        }
+    }
+
+    private var createActionMenu: some View {
+        Menu {
+            Button {
+                activeSheet = .createNotebook(folder: currentFolder)
+            } label: {
+                Label("新建笔记本", systemImage: "book.closed.fill")
+            }
+            Button {
+                activeSheet = .createFolder(parent: currentFolder)
+            } label: {
+                Label("新建文件夹", systemImage: "folder.badge.plus")
+            }
+        } label: {
+            Label("新建", systemImage: "plus.circle.fill")
+        }
+    }
+
+    // MARK: - Context Menus
+
+    @ViewBuilder
+    private func notebookContextMenu(_ notebook: Notebook) -> some View {
+        Button {
+            openNotebook(notebook)
+        } label: {
+            Label("打开笔记", systemImage: "pencil.and.scribble")
+        }
+
+        Button {
+            notebook.isFavorite.toggle()
+            notebook.updatedAt = Date()
+            try? modelContext.save()
+        } label: {
+            Label(notebook.isFavorite ? "取消收藏" : "加入星标收藏", systemImage: notebook.isFavorite ? "star.slash" : "star")
+        }
+
+        Button {
+            activeSheet = .editNotebook(notebook)
+        } label: {
+            Label("自定义封面与模板", systemImage: "paintbrush")
+        }
+
+        Button {
+            activeSheet = .moveNotebook(notebook)
+        } label: {
+            Label("移动到文件夹…", systemImage: "folder")
+        }
+
+        Button {
+            duplicateNotebook(notebook)
+        } label: {
+            Label("创建副本", systemImage: "plus.square.on.square")
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            notebookPendingDelete = notebook
+        } label: {
+            Label("删除笔记本", systemImage: "trash")
+        }
+    }
+
+    @ViewBuilder
+    private func folderContextMenu(_ folder: NoteFolder) -> some View {
+        Button {
+            activeSheet = .createNotebook(folder: folder)
+        } label: {
+            Label("在此文件夹新建笔记本", systemImage: "book.closed.fill")
+        }
+
+        Button {
+            activeSheet = .createFolder(parent: folder)
+        } label: {
+            Label("新建子文件夹", systemImage: "folder.badge.plus")
+        }
+
+        Button {
+            activeSheet = .editFolder(folder)
+        } label: {
+            Label("编辑 / 移动文件夹", systemImage: "pencil")
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            folderPendingDelete = folder
+        } label: {
+            Label("删除文件夹", systemImage: "trash")
+        }
+    }
+
+    // MARK: - Actions & Disk Synchronization
+
+    private func openNotebook(_ notebook: Notebook) {
+        notebook.lastOpenedAt = Date()
+        try? modelContext.save()
+        onOpenNotebook(notebook)
+    }
+
+    private func duplicateNotebook(_ source: Notebook) {
+        let now = Date()
+        let clone = Notebook(
+            title: "\(source.title) 副本",
+            coverStyle: source.coverStyle,
+            coverColorHex: source.coverColorHex,
+            coverAccentColorHex: source.coverAccentColorHex,
+            defaultPaperTemplate: source.defaultPaperTemplate,
+            defaultPaperColor: source.defaultPaperColor,
+            defaultPageSize: source.defaultPageSize,
+            folder: source.folder,
+            isFavorite: false,
+            createdAt: now,
+            updatedAt: now
+        )
+        modelContext.insert(clone)
+
+        // Clone notebook-level PDFs directory if present
+        let sourcePDFDir = NoteStorageManager.shared.notebookPDFDirectory(notebookID: source.id)
+        let targetPDFDir = NoteStorageManager.shared.notebookPDFDirectory(notebookID: clone.id)
+        if FileManager.default.fileExists(atPath: sourcePDFDir.path) {
+            try? FileManager.default.createDirectory(at: targetPDFDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? FileManager.default.copyItem(at: sourcePDFDir, to: targetPDFDir)
+        }
+
+        for page in source.sortedPages {
+            let newPage = NotePage(
+                pageIndex: page.pageIndex,
+                title: page.title,
+                isBookmarked: page.isBookmarked,
+                paperTemplate: page.paperTemplate,
+                paperColor: page.paperColor,
+                size: page.pageSize,
+                drawingFileName: page.drawingFileName,
+                elementsFileName: page.elementsFileName,
+                thumbnailFileName: page.thumbnailFileName,
+                pdfBackgroundFileName: page.pdfBackgroundFileName,
+                pdfBackgroundPageIndex: page.pdfBackgroundPageIndex,
+                notebook: clone,
+                createdAt: now,
+                updatedAt: now
+            )
+            modelContext.insert(newPage)
+
+            let srcPageDir = NoteStorageManager.shared.pageDirectory(pageID: page.id, in: source.id)
+            let dstPageDir = NoteStorageManager.shared.pageDirectory(pageID: newPage.id, in: clone.id)
+            if FileManager.default.fileExists(atPath: srcPageDir.path) {
+                try? FileManager.default.createDirectory(at: dstPageDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? FileManager.default.copyItem(at: srcPageDir, to: dstPageDir)
+            }
+        }
+
+        try? modelContext.save()
+        refreshStorageSize()
+    }
+
+    private func deleteNotebook(_ notebook: Notebook) {
+        let notebookID = notebook.id
+        NoteStorageManager.shared.deleteNotebookStorage(notebookID: notebookID)
+        modelContext.delete(notebook)
+        try? modelContext.save()
+        refreshStorageSize()
+    }
+
+    private func deleteFolder(_ folder: NoteFolder) {
+        let affectedNotebookIDs = folder.collectAllDescendantNotebookIDs()
+        if case .folder(let currentID) = selectedSection,
+           folder.containsDescendant(folderID: currentID) {
+            selectedSection = folder.parentFolder.map { .folder($0.id) } ?? .allDocuments
+        }
+
+        NoteStorageManager.shared.deleteFolderStorage(notebookIDs: affectedNotebookIDs)
+        modelContext.delete(folder)
+        try? modelContext.save()
+        refreshStorageSize()
+    }
+
+    private func refreshStorageSize() {
+        Task.detached(priority: .utility) {
+            let formatted = NoteStorageManager.shared.formattedStorageSize()
+            await MainActor.run {
+                storageSummaryText = formatted
+            }
+        }
+    }
+}
+
+// MARK: - Recursive Multi-Level Folder Sidebar Row
+
+private struct SidebarFolderTreeRow: View {
+    let folder: NoteFolder
+    let depth: Int
+    @Binding var selectedSection: LibrarySection
+    let onCreateSubfolder: (NoteFolder) -> Void
+    let onCreateNotebook: (NoteFolder) -> Void
+    let onEditFolder: (NoteFolder) -> Void
+    let onDeleteFolder: (NoteFolder) -> Void
+
+    @State private var isExpanded: Bool = true
+
+    private var isSelected: Bool {
+        selectedSection == .folder(folder.id)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                if !folder.subfolders.isEmpty {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isExpanded.toggle()
+                        }
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
+                            .frame(width: 18, height: 22)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Spacer().frame(width: 18)
+                }
+
+                Button {
+                    selectedSection = .folder(folder.id)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: folder.iconName)
+                            .font(.subheadline)
+                            .foregroundStyle(isSelected ? .white : Color(hex: folder.colorHex))
+                        Text(folder.name)
+                            .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? .white : .primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if folder.totalNotebookCount > 0 {
+                            Text("\(folder.totalNotebookCount)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.leading, CGFloat(depth) * 14)
+            .padding(.vertical, 6)
+            .padding(.horizontal, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? Color.accentColor : Color.clear)
+            )
+            .contextMenu {
+                Button {
+                    onCreateNotebook(folder)
+                } label: {
+                    Label("在此新建笔记本", systemImage: "book.closed.fill")
+                }
+                Button {
+                    onCreateSubfolder(folder)
+                } label: {
+                    Label("新建子文件夹", systemImage: "folder.badge.plus")
+                }
+                Button {
+                    onEditFolder(folder)
+                } label: {
+                    Label("编辑文件夹", systemImage: "pencil")
+                }
+                Divider()
+                Button(role: .destructive) {
+                    onDeleteFolder(folder)
+                } label: {
+                    Label("删除文件夹", systemImage: "trash")
+                }
+            }
+
+            if isExpanded {
+                ForEach(folder.sortedSubfolders) { child in
+                    SidebarFolderTreeRow(
+                        folder: child,
+                        depth: depth + 1,
+                        selectedSection: $selectedSection,
+                        onCreateSubfolder: onCreateSubfolder,
+                        onCreateNotebook: onCreateNotebook,
+                        onEditFolder: onEditFolder,
+                        onDeleteFolder: onDeleteFolder
+                    )
+                }
+            }
+        }
+        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
+        .listRowSeparator(.hidden)
+    }
+}
+
+// MARK: - Move Notebook Folder Picker Sheet
+
+private struct MoveNotebookFolderSheet: View {
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.dismiss) private var dismiss
+
+    let notebook: Notebook
+    let allFolders: [NoteFolder]
+
+    @State private var selectedFolderID: UUID?
+
+    init(notebook: Notebook, allFolders: [NoteFolder]) {
+        self.notebook = notebook
+        self.allFolders = allFolders
+        _selectedFolderID = State(initialValue: notebook.folder?.id)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Button {
+                    selectedFolderID = nil
+                } label: {
+                    HStack {
+                        Label("根目录（全部文档）", systemImage: "books.vertical.fill")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if selectedFolderID == nil {
+                            Image(systemName: "checkmark")
+                                .foregroundStyle(Color.accentColor)
+                                .fontWeight(.semibold)
+                        }
+                    }
+                }
+
+                Section("选择目标文件夹") {
+                    ForEach(allFolders.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) { folder in
+                        Button {
+                            selectedFolderID = folder.id
+                        } label: {
+                            HStack {
+                                Image(systemName: folder.iconName)
+                                    .foregroundStyle(Color(hex: folder.colorHex))
+                                Text(folder.breadcrumbPath.map(\.name).joined(separator: " / "))
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                if selectedFolderID == folder.id {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(Color.accentColor)
+                                        .fontWeight(.semibold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("移动《\(notebook.title)》")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("确定移动") {
+                        notebook.folder = allFolders.first { $0.id == selectedFolderID }
+                        notebook.updatedAt = Date()
+                        try? modelContext.save()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .frame(minWidth: 420, minHeight: 420)
+    }
+}

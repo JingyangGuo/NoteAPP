@@ -1,0 +1,16 @@
+# Xcode & XcodeGen generated files
+*.xcodeproj
+*.xcworkspace
+build/
+DerivedData/
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.xcuserstate
+xcuserdata/
+.DS_Store
+
+# SwiftPM
+.swiftpm/
+.build/
+Package.resolved

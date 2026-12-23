@@ -1,0 +1,106 @@
+import Foundation
+import SwiftData
+
+/// Standalone notebook containing ordered pages, cover styling, and default paper settings.
+@Model
+public final class Notebook {
+    public var id: UUID
+    public var title: String
+    public var createdAt: Date
+    public var updatedAt: Date
+    public var lastOpenedAt: Date
+    public var isFavorite: Bool
+
+    public var coverStyleRaw: String
+    public var coverColorHex: String
+    public var coverAccentColorHex: String
+
+    public var defaultPaperTemplateRaw: String
+    public var defaultPaperColorRaw: String
+    public var defaultPageSizeRaw: String
+
+    public var lastOpenedPageIndex: Int
+
+    /// Optional owning folder (`nil` means the notebook resides in the library root).
+    public var folder: NoteFolder?
+
+    /// Ordered pages belonging to this notebook.
+    @Relationship(deleteRule: .cascade, inverse: \NotePage.notebook)
+    public var pages: [NotePage] = []
+
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        coverStyle: CoverStyle = .classic,
+        coverColorHex: String = "#2B59C3",
+        coverAccentColorHex: String = "#1B3B87",
+        defaultPaperTemplate: PaperTemplate = .ruled,
+        defaultPaperColor: PaperColor = .warmCream,
+        defaultPageSize: PageSizePreset = .a4Portrait,
+        folder: NoteFolder? = nil,
+        isFavorite: Bool = false,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.lastOpenedAt = createdAt
+        self.isFavorite = isFavorite
+        self.coverStyleRaw = coverStyle.rawValue
+        self.coverColorHex = coverColorHex
+        self.coverAccentColorHex = coverAccentColorHex
+        self.defaultPaperTemplateRaw = defaultPaperTemplate.rawValue
+        self.defaultPaperColorRaw = defaultPaperColor.rawValue
+        self.defaultPageSizeRaw = defaultPageSize.rawValue
+        self.lastOpenedPageIndex = 0
+        self.folder = folder
+    }
+
+    // MARK: - Typed Accessors
+
+    public var coverStyle: CoverStyle {
+        get { CoverStyle(rawValue: coverStyleRaw) ?? .classic }
+        set { coverStyleRaw = newValue.rawValue }
+    }
+
+    public var defaultPaperTemplate: PaperTemplate {
+        get { PaperTemplate(rawValue: defaultPaperTemplateRaw) ?? .ruled }
+        set { defaultPaperTemplateRaw = newValue.rawValue }
+    }
+
+    public var defaultPaperColor: PaperColor {
+        get { PaperColor(rawValue: defaultPaperColorRaw) ?? .warmCream }
+        set { defaultPaperColorRaw = newValue.rawValue }
+    }
+
+    public var defaultPageSize: PageSizePreset {
+        get { PageSizePreset(rawValue: defaultPageSizeRaw) ?? .a4Portrait }
+        set { defaultPageSizeRaw = newValue.rawValue }
+    }
+
+    public var sortedPages: [NotePage] {
+        pages.sorted { lhs, rhs in
+            if lhs.pageIndex != rhs.pageIndex {
+                return lhs.pageIndex < rhs.pageIndex
+            }
+            return lhs.createdAt < rhs.createdAt
+        }
+    }
+
+    public var pageCount: Int {
+        pages.count
+    }
+
+    /// Re-normalizes all `pageIndex` values to contiguous `0..<count` indices.
+    public func reindexPages(using orderedPages: [NotePage]? = nil) {
+        let targetOrder = orderedPages ?? sortedPages
+        for (index, page) in targetOrder.enumerated() {
+            if page.pageIndex != index {
+                page.pageIndex = index
+            }
+        }
+        updatedAt = Date()
+    }
+}

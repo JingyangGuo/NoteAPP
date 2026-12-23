@@ -1,0 +1,110 @@
+name: Build Unsigned iPadOS IPA
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-unsigned-ipa:
+    name: Build NoteApp-Unsigned.ipa (iPadOS 18+)
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode (>= 16.0 with iOS 18 SDK)
+        run: |
+          set -euo pipefail
+          echo "Available Xcode installations:"
+          ls -d /Applications/Xcode*.app || true
+
+          # Pick the highest versioned Xcode installed (prefers Xcode 16+ for iPadOS 18 SDK)
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$LATEST_XCODE" ]; then
+            echo "Selecting $LATEST_XCODE"
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project via XcodeGen
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec project.yml
+          ls -la NoteApp.xcodeproj
+
+      - name: Build unsigned Release .app (CODE_SIGNING_ALLOWED=NO)
+        run: |
+          set -euo pipefail
+          mkdir -p build
+
+          xcodebuild \
+            -project NoteApp.xcodeproj \
+            -scheme NoteApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            VALIDATE_PRODUCT=NO \
+            clean build
+
+      - name: Package Payload into NoteApp-Unsigned.ipa
+        run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/NoteApp.app"
+
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: Built .app bundle not found at $APP_PATH"
+            find build/DerivedData/Build/Products -maxdepth 3 || true
+            exit 1
+          fi
+
+          rm -rf build/ipa build/NoteApp-Unsigned.ipa
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+
+          # Strip any stray signature directories so user sideloading/resigning stays clean
+          rm -rf build/ipa/Payload/NoteApp.app/_CodeSignature
+
+          (
+            cd build/ipa
+            zip -r -y -9 ../NoteApp-Unsigned.ipa Payload
+          )
+
+          ls -lh build/NoteApp-Unsigned.ipa
+          unzip -l build/NoteApp-Unsigned.ipa | head -n 30
+
+      - name: Upload NoteApp-Unsigned.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoteApp-Unsigned-IPA
+          path: build/NoteApp-Unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
