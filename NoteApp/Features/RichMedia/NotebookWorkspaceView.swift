@@ -26,6 +26,7 @@ public struct NotebookWorkspaceView: View {
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var activeDocumentImport: DocumentImportKind?
     @State private var editingImageElement: ImageElement?
+    @State private var isEditingNotebookCover: Bool = false
     @State private var importErrorMessage: String?
 
     public init(notebook: Notebook, router: NavigationRouter) {
@@ -86,6 +87,9 @@ public struct NotebookWorkspaceView: View {
                 },
                 onImportAudio: {
                     activeDocumentImport = .audioAttachment
+                },
+                onEditNotebookCover: {
+                    isEditingNotebookCover = true
                 }
             )
 
@@ -106,7 +110,7 @@ public struct NotebookWorkspaceView: View {
                             activeDocumentImport = .pdfBackground
                         }
                     )
-                    .frame(width: 224)
+                    .frame(width: 196)
                     .transition(.move(edge: .leading))
 
                     Divider()
@@ -123,6 +127,12 @@ public struct NotebookWorkspaceView: View {
                             audioProgress: audioManager.progress,
                             onToggleAudioPlayback: { audioElement in
                                 toggleAudioPlayback(for: audioElement, on: page)
+                            },
+                            onSwipeNextPage: {
+                                handleFingerSwipeNextPage()
+                            },
+                            onSwipePreviousPage: {
+                                handleFingerSwipePreviousPage()
                             },
                             onContainerReady: { container in
                                 canvasContainerBox.container = container
@@ -319,6 +329,12 @@ public struct NotebookWorkspaceView: View {
                 }
             }
         }
+        .sheet(isPresented: $isEditingNotebookCover) {
+            CreateNotebookSheet(editingNotebook: notebook) { _ in
+                canvasViewModel.thumbnailRefreshToken = UUID()
+                router.showToast("已更新笔记本封面与默认模板")
+            }
+        }
         .sheet(
             isPresented: Binding(
                 get: { router.externalPreviewURL != nil },
@@ -394,6 +410,71 @@ public struct NotebookWorkspaceView: View {
         canvasViewModel.onRequestEditRichText = { element in
             canvasViewModel.editingRichTextID = element.id
         }
+    }
+
+    // MARK: - Finger Page-Flip & Auto-Add-Page (Hand-Pencil Coordination)
+
+    private func handleFingerSwipeNextPage() {
+        let pages = orderedPages
+        guard let current = activePage,
+              let idx = pages.firstIndex(where: { $0.id == current.id }) else {
+            return
+        }
+
+        canvasViewModel.flushPendingSavesImmediately()
+
+        if idx + 1 < pages.count {
+            let nextPage = pages[idx + 1]
+            router.activePageID = nextPage.id
+            notebook.lastOpenedPageIndex = nextPage.pageIndex
+            try? modelContext.save()
+            HapticFeedbackEngine.shared.toolSelected()
+            router.showToast("第 \(nextPage.pageIndex + 1) / \(pages.count) 页")
+        } else {
+            // Swiping left on the last page automatically appends a fresh page (GoodNotes behavior)
+            let now = Date()
+            let newPage = NotePage(
+                pageIndex: pages.count,
+                title: "",
+                isBookmarked: false,
+                paperTemplate: notebook.defaultPaperTemplate,
+                paperColor: notebook.defaultPaperColor,
+                size: notebook.defaultPageSize.size,
+                notebook: notebook,
+                createdAt: now,
+                updatedAt: now
+            )
+            modelContext.insert(newPage)
+            var updatedOrder = pages
+            updatedOrder.append(newPage)
+            notebook.reindexPages(using: updatedOrder)
+            notebook.lastOpenedPageIndex = newPage.pageIndex
+            notebook.updatedAt = now
+            try? modelContext.save()
+
+            PageThumbnailGenerator.generateAndSaveThumbnail(for: newPage)
+            router.activePageID = newPage.id
+            canvasViewModel.thumbnailRefreshToken = UUID()
+            HapticFeedbackEngine.shared.tapePathCompleted(at: .zero)
+            router.showToast("已自动新建第 \(newPage.pageIndex + 1) 页")
+        }
+    }
+
+    private func handleFingerSwipePreviousPage() {
+        let pages = orderedPages
+        guard let current = activePage,
+              let idx = pages.firstIndex(where: { $0.id == current.id }),
+              idx > 0 else {
+            return
+        }
+
+        canvasViewModel.flushPendingSavesImmediately()
+        let prevPage = pages[idx - 1]
+        router.activePageID = prevPage.id
+        notebook.lastOpenedPageIndex = prevPage.pageIndex
+        try? modelContext.save()
+        HapticFeedbackEngine.shared.toolSelected()
+        router.showToast("第 \(prevPage.pageIndex + 1) / \(pages.count) 页")
     }
 
     // MARK: - Media Insertion Handlers

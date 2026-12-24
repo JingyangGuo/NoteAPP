@@ -9,6 +9,8 @@ public struct HybridCanvasRepresentable: UIViewRepresentable {
     public var isAudioPlaying: Bool
     public var audioProgress: Double
     public var onToggleAudioPlayback: ((AudioElement) -> Void)?
+    public var onSwipeNextPage: (() -> Void)?
+    public var onSwipePreviousPage: (() -> Void)?
     public var onContainerReady: ((HybridCanvasContainerView) -> Void)?
 
     public init(
@@ -18,6 +20,8 @@ public struct HybridCanvasRepresentable: UIViewRepresentable {
         isAudioPlaying: Bool = false,
         audioProgress: Double = 0,
         onToggleAudioPlayback: ((AudioElement) -> Void)? = nil,
+        onSwipeNextPage: (() -> Void)? = nil,
+        onSwipePreviousPage: (() -> Void)? = nil,
         onContainerReady: ((HybridCanvasContainerView) -> Void)? = nil
     ) {
         self.page = page
@@ -26,12 +30,16 @@ public struct HybridCanvasRepresentable: UIViewRepresentable {
         self.isAudioPlaying = isAudioPlaying
         self.audioProgress = audioProgress
         self.onToggleAudioPlayback = onToggleAudioPlayback
+        self.onSwipeNextPage = onSwipeNextPage
+        self.onSwipePreviousPage = onSwipePreviousPage
         self.onContainerReady = onContainerReady
     }
 
     public func makeUIView(context: Context) -> HybridCanvasContainerView {
         let container = HybridCanvasContainerView()
         container.onToggleAudioHandler = onToggleAudioPlayback
+        container.onSwipeNextPage = onSwipeNextPage
+        container.onSwipePreviousPage = onSwipePreviousPage
         container.synchronize(
             with: viewModel,
             page: page,
@@ -47,6 +55,8 @@ public struct HybridCanvasRepresentable: UIViewRepresentable {
 
     public func updateUIView(_ uiView: HybridCanvasContainerView, context: Context) {
         uiView.onToggleAudioHandler = onToggleAudioPlayback
+        uiView.onSwipeNextPage = onSwipeNextPage
+        uiView.onSwipePreviousPage = onSwipePreviousPage
         uiView.synchronize(
             with: viewModel,
             page: page,

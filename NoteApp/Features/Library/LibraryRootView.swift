@@ -880,6 +880,11 @@ public struct LibraryRootView: View {
             coverStyle: source.coverStyle,
             coverColorHex: source.coverColorHex,
             coverAccentColorHex: source.coverAccentColorHex,
+            customCoverImageFileName: source.customCoverImageFileName,
+            coverSubtitle: source.coverSubtitle,
+            coverBadgeSymbol: source.coverBadgeSymbol,
+            customCoverShowTitleOverlay: source.customCoverShowTitleOverlay,
+            customCoverDimOpacity: source.customCoverDimOpacity,
             defaultPaperTemplate: source.defaultPaperTemplate,
             defaultPaperColor: source.defaultPaperColor,
             defaultPageSize: source.defaultPageSize,
@@ -889,6 +894,16 @@ public struct LibraryRootView: View {
             updatedAt: now
         )
         modelContext.insert(clone)
+
+        // Clone custom cover image if present
+        if let coverFile = source.customCoverImageFileName, !coverFile.isEmpty {
+            let srcCover = NoteStorageManager.shared.notebookCoverURL(fileName: coverFile, in: source.id)
+            let dstCover = NoteStorageManager.shared.notebookCoverURL(fileName: coverFile, in: clone.id)
+            if FileManager.default.fileExists(atPath: srcCover.path) {
+                try? FileManager.default.createDirectory(at: dstCover.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? FileManager.default.copyItem(at: srcCover, to: dstCover)
+            }
+        }
 
         // Clone notebook-level PDFs directory if present
         let sourcePDFDir = NoteStorageManager.shared.notebookPDFDirectory(notebookID: source.id)

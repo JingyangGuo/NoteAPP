@@ -14,6 +14,7 @@ public struct CanvasToolbarView: View {
     public let onInsertPhoto: () -> Void
     public let onImportPDF: () -> Void
     public let onImportAudio: () -> Void
+    public var onEditNotebookCover: (() -> Void)?
 
     public init(
         viewModel: CanvasViewModel,
@@ -25,7 +26,8 @@ public struct CanvasToolbarView: View {
         onInsertRichText: @escaping () -> Void,
         onInsertPhoto: @escaping () -> Void,
         onImportPDF: @escaping () -> Void,
-        onImportAudio: @escaping () -> Void
+        onImportAudio: @escaping () -> Void,
+        onEditNotebookCover: (() -> Void)? = nil
     ) {
         self.viewModel = viewModel
         self.pageNumber = pageNumber
@@ -37,6 +39,7 @@ public struct CanvasToolbarView: View {
         self.onInsertPhoto = onInsertPhoto
         self.onImportPDF = onImportPDF
         self.onImportAudio = onImportAudio
+        self.onEditNotebookCover = onEditNotebookCover
     }
 
     public var body: some View {
@@ -63,15 +66,17 @@ public struct CanvasToolbarView: View {
     // MARK: - Primary Bar
 
     private var primaryToolbarRow: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             // Left: Back to Library + Page Sidebar Toggle + Page Counter
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button(action: onBackToLibrary) {
                     Label("书架", systemImage: "chevron.left")
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
 
                 Button(action: onToggleSidebar) {
                     Image(systemName: isSidebarVisible ? "sidebar.left" : "sidebar.squares.left")
@@ -82,18 +87,20 @@ public struct CanvasToolbarView: View {
                 .controlSize(.small)
                 .help("显示/隐藏页面缩略图侧边栏")
 
-                Text("\(pageNumber) / \(max(1, totalPages))")
+                Text("\(pageNumber)/\(max(1, totalPages))")
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 7)
                     .padding(.vertical, 4)
                     .background(Color.secondary.opacity(0.12), in: Capsule())
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
-            // Center: 5 Core Hybrid Canvas Interaction Modes
-            HStack(spacing: 4) {
+            // Center: 5 Core Hybrid Canvas Interaction Modes (single-line, never wraps vertically)
+            HStack(spacing: 2) {
                 ForEach(CanvasInteractionMode.allCases) { mode in
                     let isSelected = (viewModel.interactionMode == mode)
                     Button {
@@ -108,15 +115,17 @@ public struct CanvasToolbarView: View {
                         }
                         HapticFeedbackEngine.shared.toolSelected()
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             Image(systemName: mode.symbolName)
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                             Text(mode.displayName)
-                                .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                                .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(isSelected ? .white : .primary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 7)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
                         .background(
                             Capsule()
                                 .fill(isSelected ? modeAccentColor(mode) : Color.clear)
@@ -128,15 +137,10 @@ public struct CanvasToolbarView: View {
             .padding(3)
             .background(Color.secondary.opacity(0.12), in: Capsule())
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
-            // Right: Live Pencil Pro Telemetry + Undo/Redo + Zoom + Insert Menu + Settings
-            HStack(spacing: 8) {
-                if viewModel.telemetry.isHovering {
-                    pencilTelemetryBadge
-                        .transition(.opacity.combined(with: .scale))
-                }
-
+            // Right: Global Tape Toggle + Undo/Redo + Insert Menu + Zoom Pill
+            HStack(spacing: 6) {
                 // Quick global toggle for Study Tapes right in the primary bar whenever tapes exist
                 if viewModel.hasAnyStudyTapes {
                     Button {
@@ -146,11 +150,8 @@ public struct CanvasToolbarView: View {
                             at: .zero
                         )
                     } label: {
-                        Label(
-                            viewModel.areAllStudyTapesRevealed ? "全部遮挡" : "全部显隐",
-                            systemImage: viewModel.areAllStudyTapesRevealed ? "eye.slash.fill" : "eye.fill"
-                        )
-                        .font(.caption.weight(.semibold))
+                        Image(systemName: viewModel.areAllStudyTapesRevealed ? "eye.slash.fill" : "eye.fill")
+                            .font(.caption.weight(.semibold))
                     }
                     .buttonStyle(.bordered)
                     .tint(.orange)
@@ -164,7 +165,7 @@ public struct CanvasToolbarView: View {
                         viewModel.performUndo()
                     } label: {
                         Image(systemName: "arrow.uturn.backward")
-                            .frame(width: 28, height: 26)
+                            .frame(width: 24, height: 24)
                     }
                     .disabled(!viewModel.canUndo)
 
@@ -172,7 +173,7 @@ public struct CanvasToolbarView: View {
                         viewModel.performRedo()
                     } label: {
                         Image(systemName: "arrow.uturn.forward")
-                            .frame(width: 28, height: 26)
+                            .frame(width: 24, height: 24)
                     }
                     .disabled(!viewModel.canRedo)
                 }
@@ -194,11 +195,13 @@ public struct CanvasToolbarView: View {
                         Label("导入音频附件（内嵌播放条）", systemImage: "waveform.badge.plus")
                     }
                 } label: {
-                    Label("插入", systemImage: "plus.circle.fill")
+                    Label("插入", systemImage: "plus")
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
 
                 // Zoom Fit Pill & Pencil Options Menu
                 Menu {
@@ -208,21 +211,28 @@ public struct CanvasToolbarView: View {
                         Label("适配页面宽度 (Fit Width)", systemImage: "arrow.left.and.right.square")
                     }
 
+                    if let onEditNotebookCover {
+                        Button(action: onEditNotebookCover) {
+                            Label("自定义笔记本封面与模板", systemImage: "book.closed.fill")
+                        }
+                    }
+
                     Divider()
 
-                    Toggle("允许手指绘制（关闭则仅 Apple Pencil）", isOn: $viewModel.allowsFingerDrawing)
-                    Toggle("显示 Apple Pencil Pro 悬停光标", isOn: $viewModel.showsPencilHoverCursor)
+                    Toggle("允许手指绘制（关闭则仅 Apple Pencil 手写，手指左/右滑翻页）", isOn: $viewModel.allowsFingerDrawing)
                 } label: {
                     Text("\(Int(round(viewModel.currentZoomScale * 100)))%")
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(.primary)
-                        .padding(.horizontal, 9)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                         .background(Color.secondary.opacity(0.14), in: Capsule())
                 }
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 8)
     }
 
@@ -349,20 +359,6 @@ public struct CanvasToolbarView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
         }
-    }
-
-    private var pencilTelemetryBadge: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "applepencil.gen2")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.blue)
-            Text("侧旋 \(viewModel.telemetry.rollAngleDegrees)° · 倾角 \(viewModel.telemetry.altitudeAngleDegrees)°")
-                .font(.caption2.monospacedDigit().weight(.medium))
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(Color.blue.opacity(0.10), in: Capsule())
     }
 
     private func modeAccentColor(_ mode: CanvasInteractionMode) -> Color {

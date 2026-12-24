@@ -14,6 +14,11 @@ public final class Notebook {
     public var coverStyleRaw: String
     public var coverColorHex: String
     public var coverAccentColorHex: String
+    public var customCoverImageFileName: String? = nil
+    public var coverSubtitle: String = ""
+    public var coverBadgeSymbol: String = ""
+    public var customCoverShowTitleOverlay: Bool = true
+    public var customCoverDimOpacity: Double = 0.18
 
     public var defaultPaperTemplateRaw: String
     public var defaultPaperColorRaw: String
@@ -34,6 +39,11 @@ public final class Notebook {
         coverStyle: CoverStyle = .classic,
         coverColorHex: String = "#2B59C3",
         coverAccentColorHex: String = "#1B3B87",
+        customCoverImageFileName: String? = nil,
+        coverSubtitle: String = "",
+        coverBadgeSymbol: String = "",
+        customCoverShowTitleOverlay: Bool = true,
+        customCoverDimOpacity: Double = 0.18,
         defaultPaperTemplate: PaperTemplate = .ruled,
         defaultPaperColor: PaperColor = .warmCream,
         defaultPageSize: PageSizePreset = .a4Portrait,
@@ -51,6 +61,11 @@ public final class Notebook {
         self.coverStyleRaw = coverStyle.rawValue
         self.coverColorHex = coverColorHex
         self.coverAccentColorHex = coverAccentColorHex
+        self.customCoverImageFileName = customCoverImageFileName
+        self.coverSubtitle = coverSubtitle
+        self.coverBadgeSymbol = coverBadgeSymbol
+        self.customCoverShowTitleOverlay = customCoverShowTitleOverlay
+        self.customCoverDimOpacity = customCoverDimOpacity
         self.defaultPaperTemplateRaw = defaultPaperTemplate.rawValue
         self.defaultPaperColorRaw = defaultPaperColor.rawValue
         self.defaultPageSizeRaw = defaultPageSize.rawValue

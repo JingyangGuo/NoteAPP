@@ -75,6 +75,7 @@ public final class NoteStorageManager: @unchecked Sendable {
     private let ioQueue = DispatchQueue(label: "com.noteapp.storage.io", qos: .userInitiated)
     private let thumbnailCache = NSCache<NSString, UIImage>()
     private let mediaImageCache = NSCache<NSString, UIImage>()
+    private let coverImageCache = NSCache<NSString, UIImage>()
 
     private let jsonEncoder: JSONEncoder = {
         let encoder = JSONEncoder()
@@ -103,6 +104,9 @@ public final class NoteStorageManager: @unchecked Sendable {
 
         mediaImageCache.countLimit = 80
         mediaImageCache.totalCostLimit = 120 * 1024 * 1024 // ~120 MB
+
+        coverImageCache.countLimit = 60
+        coverImageCache.totalCostLimit = 80 * 1024 * 1024 // ~80 MB
 
         try? ensureDirectoryExists(self.rootDirectory)
     }
@@ -442,6 +446,68 @@ public final class NoteStorageManager: @unchecked Sendable {
         }
     }
 
+    // MARK: - Notebook Custom Cover Persistence
+
+    public func notebookCoverURL(fileName: String, in notebookID: UUID) -> URL {
+        notebookDirectory(notebookID: notebookID).appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    public func saveCustomCoverImage(
+        _ image: UIImage,
+        for notebookID: UUID,
+        compressionQuality: CGFloat = 0.88
+    ) throws -> String {
+        let normalized = normalizedImageForStorage(image, maxDimension: 1600)
+        guard let data = normalized.jpegData(compressionQuality: compressionQuality) ?? normalized.pngData() else {
+            throw NoteStorageError.imageEncodingFailed
+        }
+
+        let fileName = "cover-\(UUID().uuidString).jpg"
+        let fileURL = notebookCoverURL(fileName: fileName, in: notebookID)
+
+        try ioQueue.sync {
+            let nbDir = notebookDirectory(notebookID: notebookID)
+            try ensureDirectoryExists(nbDir)
+            do {
+                try data.write(to: fileURL, options: [.atomic])
+            } catch {
+                throw NoteStorageError.fileWriteFailed(fileURL, error)
+            }
+        }
+
+        coverImageCache.setObject(normalized, forKey: cacheKey(for: fileURL), cost: estimatedImageCost(normalized))
+        return fileName
+    }
+
+    public func loadCustomCoverImage(fileName: String, in notebookID: UUID) -> UIImage? {
+        let fileURL = notebookCoverURL(fileName: fileName, in: notebookID)
+        let key = cacheKey(for: fileURL)
+        if let cached = coverImageCache.object(forKey: key) {
+            return cached
+        }
+
+        let loaded: UIImage? = ioQueue.sync {
+            guard FileManager().fileExists(atPath: fileURL.path),
+                  let data = try? Data(contentsOf: fileURL) else {
+                return nil
+            }
+            return UIImage(data: data)
+        }
+
+        if let loaded {
+            coverImageCache.setObject(loaded, forKey: key, cost: estimatedImageCost(loaded))
+        }
+        return loaded
+    }
+
+    public func deleteCustomCoverImage(fileName: String, in notebookID: UUID) {
+        let fileURL = notebookCoverURL(fileName: fileName, in: notebookID)
+        coverImageCache.removeObject(forKey: cacheKey(for: fileURL))
+        ioQueue.sync {
+            try? FileManager().removeItem(at: fileURL)
+        }
+    }
+
     // MARK: - Audio Media Import & Access
 
     public func audioURL(fileName: String, for pageID: UUID, in notebookID: UUID) -> URL {
@@ -633,6 +699,7 @@ public final class NoteStorageManager: @unchecked Sendable {
         let dir = notebookDirectory(notebookID: notebookID)
         thumbnailCache.removeAllObjects()
         mediaImageCache.removeAllObjects()
+        coverImageCache.removeAllObjects()
         ioQueue.sync {
             let fm = FileManager()
             if fm.fileExists(atPath: dir.path) {

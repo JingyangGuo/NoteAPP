@@ -138,8 +138,9 @@ public struct PageThumbnailSidebarView: View {
                                 }
                             }
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 14)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 12)
+                        .padding(.bottom, 96)
                     }
                     .onChange(of: selectedPageID) { _, newID in
                         if let newID {
@@ -150,9 +151,6 @@ public struct PageThumbnailSidebarView: View {
                     }
                 }
             }
-
-            Divider()
-            sidebarFooter
         }
         .background(Color(uiColor: .secondarySystemGroupedBackground))
         .sheet(item: $activeSheet) { sheet in
@@ -220,16 +218,32 @@ public struct PageThumbnailSidebarView: View {
 
     private var sidebarHeader: some View {
         VStack(spacing: 10) {
-            HStack {
-                Label("页面缩略图", systemImage: "rectangle.grid.1x2.fill")
+            HStack(spacing: 6) {
+                Text("页面 (\(orderedPages.count))")
                     .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
                 Spacer()
-                Text("\(orderedPages.count) 页")
-                    .font(.caption.monospacedDigit().weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                Button {
+                    quickInsertDefaultPage()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.caption.weight(.bold))
+                        .frame(width: 26, height: 24)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .help("快速添加一页")
+
+                Button {
+                    activeSheet = .addPage(anchorIndex: currentSelectedIndex)
+                } label: {
+                    Image(systemName: "doc.badge.plus")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 26, height: 24)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("选择纸张模板或导入 PDF")
             }
 
             Picker("过滤", selection: $filter) {
@@ -239,8 +253,8 @@ public struct PageThumbnailSidebarView: View {
             .pickerStyle(.segmented)
             .controlSize(.small)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 
     private var emptyFilterState: some View {
@@ -260,31 +274,6 @@ public struct PageThumbnailSidebarView: View {
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var sidebarFooter: some View {
-        HStack(spacing: 8) {
-            Button {
-                quickInsertDefaultPage()
-            } label: {
-                Label("快速加页", systemImage: "plus")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.regular)
-
-            Button {
-                activeSheet = .addPage(anchorIndex: currentSelectedIndex)
-            } label: {
-                Image(systemName: "doc.badge.plus")
-                    .font(.body.weight(.semibold))
-                    .frame(width: 38, height: 34)
-            }
-            .buttonStyle(.bordered)
-            .help("选择纸张模板或导入 PDF")
-        }
-        .padding(12)
     }
 
     // MARK: - Page Management Operations

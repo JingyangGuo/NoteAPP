@@ -13,6 +13,9 @@ public final class HybridCanvasContainerView: UIView {
     public weak var viewModel: CanvasViewModel?
     /// Direct audio toggle bridge wired by `HybridCanvasRepresentable` -> Stage 4 `AudioPlayerManager`.
     public var onToggleAudioHandler: ((AudioElement) -> Void)?
+    /// Finger-only swipe callbacks for hand-pencil coordination (flip page / auto-add page on last page).
+    public var onSwipeNextPage: (() -> Void)?
+    public var onSwipePreviousPage: (() -> Void)?
 
     // MARK: - Nested Layer Hierarchy
 
@@ -24,9 +27,12 @@ public final class HybridCanvasContainerView: UIView {
     private let tapeDrawingOverlay = StudyTapeDrawingOverlayView()
 
     // Floating Apple Pencil Pro hardware chrome (lives in viewport coordinates above scrollView)
-    private let hoverCursorView = PencilHoverCursorView()
     private let radialPaletteView = RadialToolPaletteView()
     private let pencilController = PencilProInteractionController()
+
+    // Finger-only page-flip gestures (never triggered by Apple Pencil)
+    private lazy var fingerSwipeLeft = UISwipeGestureRecognizer(target: self, action: #selector(handleFingerSwipeLeft))
+    private lazy var fingerSwipeRight = UISwipeGestureRecognizer(target: self, action: #selector(handleFingerSwipeRight))
 
     // Native Apple PencilKit Tool Picker
     private let toolPicker = PKToolPicker()
@@ -43,8 +49,8 @@ public final class HybridCanvasContainerView: UIView {
     private var isProgrammaticallyUpdatingDrawing: Bool = false
     private var previousNonEraserTool: PKTool = PKInkingTool(.pen, color: UIColor(hex: "#1D2433"), width: 4.0)
     private var hasPerformedInitialFit: Bool = false
+    private var lastFitZoomScale: CGFloat = 1.0
     private var lastBoundsSize: CGSize = .zero
-    private var lastTelemetryUpdateTime: CFTimeInterval = 0
 
     // MARK: - Init
 
@@ -128,8 +134,7 @@ public final class HybridCanvasContainerView: UIView {
         }
         pageContentView.addSubview(tapeDrawingOverlay)
 
-        // 3. Viewport-space Apple Pencil Pro Hover Cursor & Radial Squeeze Palette
-        addSubview(hoverCursorView)
+        // 3. Viewport-space Apple Pencil Pro Radial Squeeze Palette
         addSubview(radialPaletteView)
 
         radialPaletteView.onSelectAction = { [weak self] action in
@@ -138,6 +143,21 @@ public final class HybridCanvasContainerView: UIView {
             self.executeToolRequestIfNeeded(from: vm)
             self.syncModeAndToolPicker(from: vm)
         }
+
+        // 4. Finger-only horizontal swipe gestures for hand-pencil coordination
+        let fingerTouchType = NSNumber(value: UITouch.TouchType.direct.rawValue)
+        fingerSwipeLeft.direction = .left
+        fingerSwipeLeft.allowedTouchTypes = [fingerTouchType]
+        fingerSwipeLeft.delegate = self
+        addGestureRecognizer(fingerSwipeLeft)
+
+        fingerSwipeRight.direction = .right
+        fingerSwipeRight.allowedTouchTypes = [fingerTouchType]
+        fingerSwipeRight.delegate = self
+        addGestureRecognizer(fingerSwipeRight)
+
+        outerScrollView.panGestureRecognizer.require(toFail: fingerSwipeLeft)
+        outerScrollView.panGestureRecognizer.require(toFail: fingerSwipeRight)
 
         // Attach PencilKit ToolPicker observers
         toolPicker.addObserver(pkCanvasView)
@@ -275,11 +295,6 @@ public final class HybridCanvasContainerView: UIView {
 
         // 6. Sync Interaction Modes, ScrollView Pinch Policy & PKToolPicker visibility
         syncModeAndToolPicker(from: viewModel)
-        syncHoverCursorStyle(from: viewModel)
-
-        if !viewModel.showsPencilHoverCursor {
-            hoverCursorView.hideCursor(animated: false)
-        }
     }
 
     /// Returns the page-space coordinates currently centered in the user's visible viewport.
@@ -314,6 +329,7 @@ public final class HybridCanvasContainerView: UIView {
         let horizontalPadding: CGFloat = 56
         let targetScale = (bounds.width - horizontalPadding) / loadedPageSize.width
         let clamped = max(outerScrollView.minimumZoomScale, min(1.35, targetScale))
+        lastFitZoomScale = clamped
 
         if animated {
             UIView.animate(withDuration: 0.28, delay: 0, options: [.curveEaseInOut]) {
@@ -328,7 +344,6 @@ public final class HybridCanvasContainerView: UIView {
             applyHighResolutionScale(for: clamped)
         }
         viewModel?.currentZoomScale = clamped
-        hoverCursorView.canvasZoomScale = clamped
     }
 
     private func centerPageContentIfNeeded() {
@@ -427,40 +442,30 @@ public final class HybridCanvasContainerView: UIView {
         }
     }
 
-    private func syncHoverCursorStyle(from vm: CanvasViewModel) {
-        switch vm.interactionMode {
-        case .studyTape:
-            hoverCursorView.cursorStyle = .studyTape(
-                color: UIColor(hex: vm.tapeColorHex),
-                width: CGFloat(vm.tapeWidth),
-                pattern: vm.tapePattern
-            )
+    @objc private func handleFingerSwipeLeft() {
+        guard canPerformFingerPageSwipe() else { return }
+        onSwipeNextPage?()
+    }
 
-        case .handwriting:
-            if let inking = pkCanvasView.tool as? PKInkingTool {
-                switch inking.inkType {
-                case .marker, .fountainPen:
-                    hoverCursorView.cursorStyle = .chiselHighlighter(
-                        color: inking.color,
-                        width: max(12, inking.width)
-                    )
-                default:
-                    hoverCursorView.cursorStyle = .pen(
-                        color: inking.color,
-                        width: max(4, inking.width)
-                    )
-                }
-            } else if pkCanvasView.tool is PKEraserTool {
-                hoverCursorView.cursorStyle = .eraser(width: 24)
-            } else if pkCanvasView.tool is PKLassoTool {
-                hoverCursorView.cursorStyle = .lasso
-            } else {
-                hoverCursorView.cursorStyle = .pointer
-            }
+    @objc private func handleFingerSwipeRight() {
+        guard canPerformFingerPageSwipe() else { return }
+        onSwipePreviousPage?()
+    }
 
-        case .objectSelect, .richText, .review:
-            hoverCursorView.cursorStyle = .pointer
+    private func canPerformFingerPageSwipe() -> Bool {
+        guard let vm = viewModel else { return false }
+        // Never swipe pages while editing text, manipulating a selected object, or zoomed in closely
+        if vm.editingRichTextID != nil || radialPaletteView.isPresented { return false }
+        if vm.interactionMode == .objectSelect && vm.selectedElementID != nil { return false }
+        if outerScrollView.zoomScale > lastFitZoomScale * 1.15 { return false }
+        return true
+    }
+
+    public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === fingerSwipeLeft || gestureRecognizer === fingerSwipeRight {
+            return canPerformFingerPageSwipe()
         }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
     private func currentRadialAction(for vm: CanvasViewModel) -> RadialQuickAction {
@@ -489,17 +494,19 @@ extension HybridCanvasContainerView: UIScrollViewDelegate {
 
     public func scrollViewDidZoom(_ scrollView: UIScrollView) {
         centerPageContentIfNeeded()
-        hoverCursorView.canvasZoomScale = scrollView.zoomScale
         viewModel?.currentZoomScale = scrollView.zoomScale
     }
 
     public func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
         centerPageContentIfNeeded()
         applyHighResolutionScale(for: scale)
-        hoverCursorView.canvasZoomScale = scale
         viewModel?.currentZoomScale = scale
     }
 }
+
+// MARK: - UIGestureRecognizerDelegate
+
+extension HybridCanvasContainerView: UIGestureRecognizerDelegate {}
 
 // MARK: - PKCanvasViewDelegate & PKToolPickerObserver
 
@@ -539,8 +546,6 @@ extension HybridCanvasContainerView: PKCanvasViewDelegate, PKToolPickerObserver 
             vm.isUsingLasso = true
             vm.isUsingHighlighter = false
         }
-
-        syncHoverCursorStyle(from: vm)
     }
 }
 
@@ -595,7 +600,6 @@ extension HybridCanvasContainerView: PencilProInteractionControllerDelegate {
         }
 
         syncModeAndToolPicker(from: vm)
-        syncHoverCursorStyle(from: vm)
         HapticFeedbackEngine.shared.toolSelected(at: location)
     }
 
@@ -603,35 +607,12 @@ extension HybridCanvasContainerView: PencilProInteractionControllerDelegate {
         tapeDrawingOverlay.latestHoverRollAngle = pose.rollAngle
 
         if radialPaletteView.isPresented {
-            hoverCursorView.hideCursor(animated: false)
             radialPaletteView.updateHoverLocation(pose.location)
-        } else if viewModel?.showsPencilHoverCursor == true {
-            hoverCursorView.updateHoverPose(
-                location: pose.location,
-                zOffset: pose.zOffset,
-                altitudeAngle: pose.altitudeAngle,
-                azimuthAngle: pose.azimuthAngle,
-                rollAngle: pose.rollAngle
-            )
-        }
-
-        // Throttle SwiftUI telemetry badge updates to ~15Hz so 120Hz hover stays zero-overhead
-        let now = CACurrentMediaTime()
-        if now - lastTelemetryUpdateTime >= 0.065 {
-            lastTelemetryUpdateTime = now
-            viewModel?.telemetry = PencilTelemetryState(
-                isHovering: true,
-                rollAngleRadians: pose.rollAngle,
-                altitudeAngleRadians: pose.altitudeAngle,
-                azimuthAngleRadians: pose.azimuthAngle,
-                zOffset: pose.zOffset
-            )
         }
     }
 
     public func pencilControllerDidEndHover(_ controller: PencilProInteractionController) {
-        hoverCursorView.hideCursor(animated: true)
-        viewModel?.telemetry.isHovering = false
+        // Hover ended cleanly; no floating cursor to dismiss.
     }
 }
 

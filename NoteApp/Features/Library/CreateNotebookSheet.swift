@@ -1,5 +1,7 @@
 import SwiftUI
 import SwiftData
+import PhotosUI
+import UIKit
 
 /// Modal studio sheet for creating a new `Notebook` or editing an existing notebook's cover & paper defaults.
 public struct CreateNotebookSheet: View {
@@ -11,17 +13,40 @@ public struct CreateNotebookSheet: View {
     public let onCompleted: ((Notebook) -> Void)?
 
     @State private var title: String
+    @State private var coverSubtitle: String
+    @State private var coverBadgeSymbol: String
     @State private var coverStyle: CoverStyle
     @State private var coverColorHex: String
     @State private var coverAccentColorHex: String
     @State private var customPrimaryColor: Color
     @State private var customAccentColor: Color
+    @State private var customCoverImage: UIImage?
+    @State private var didModifyCustomCoverImage: Bool = false
+    @State private var customCoverShowTitleOverlay: Bool
+    @State private var customCoverDimOpacity: Double
+    @State private var selectedCoverPhotoItem: PhotosPickerItem?
+
     @State private var paperTemplate: PaperTemplate
     @State private var paperColor: PaperColor
     @State private var pageSize: PageSizePreset
     @State private var applyPaperToExistingPages: Bool = false
 
     private let suggestedTitles = ["高等数学笔记", "英语词汇与阅读", "产品架构草图", "会议纪要", "错题复盘本"]
+    private let badgeSymbolOptions: [String] = [
+        "",
+        "sparkles",
+        "graduationcap.fill",
+        "atom",
+        "function",
+        "book.fill",
+        "brain.head.profile",
+        "pencil.and.outline",
+        "music.note",
+        "globe.asia.australia.fill",
+        "heart.fill",
+        "bolt.fill",
+        "leaf.fill"
+    ]
 
     public init(
         editingNotebook: Notebook? = nil,
@@ -33,19 +58,36 @@ public struct CreateNotebookSheet: View {
         self.onCompleted = onCompleted
 
         let initialTitle = editingNotebook?.title ?? ""
+        let initialSubtitle = editingNotebook?.coverSubtitle ?? ""
+        let initialSymbol = editingNotebook?.coverBadgeSymbol ?? ""
         let initialStyle = editingNotebook?.coverStyle ?? .classic
         let initialPrimary = editingNotebook?.coverColorHex ?? CoverColorPreset.allPresets[0].primaryHex
         let initialAccent = editingNotebook?.coverAccentColorHex ?? CoverColorPreset.allPresets[0].accentHex
+        let initialShowOverlay = editingNotebook?.customCoverShowTitleOverlay ?? true
+        let initialDimOpacity = editingNotebook?.customCoverDimOpacity ?? 0.18
         let initialTemplate = editingNotebook?.defaultPaperTemplate ?? .ruled
         let initialPaperColor = editingNotebook?.defaultPaperColor ?? .warmCream
         let initialSize = editingNotebook?.defaultPageSize ?? .a4Portrait
 
+        let loadedImage: UIImage? = {
+            guard let nb = editingNotebook,
+                  let fileName = nb.customCoverImageFileName, !fileName.isEmpty else {
+                return nil
+            }
+            return NoteStorageManager.shared.loadCustomCoverImage(fileName: fileName, in: nb.id)
+        }()
+
         _title = State(initialValue: initialTitle)
+        _coverSubtitle = State(initialValue: initialSubtitle)
+        _coverBadgeSymbol = State(initialValue: initialSymbol)
         _coverStyle = State(initialValue: initialStyle)
         _coverColorHex = State(initialValue: initialPrimary)
         _coverAccentColorHex = State(initialValue: initialAccent)
         _customPrimaryColor = State(initialValue: Color(hex: initialPrimary))
         _customAccentColor = State(initialValue: Color(hex: initialAccent))
+        _customCoverImage = State(initialValue: loadedImage)
+        _customCoverShowTitleOverlay = State(initialValue: initialShowOverlay)
+        _customCoverDimOpacity = State(initialValue: initialDimOpacity)
         _paperTemplate = State(initialValue: initialTemplate)
         _paperColor = State(initialValue: initialPaperColor)
         _pageSize = State(initialValue: initialSize)
@@ -71,8 +113,12 @@ public struct CreateNotebookSheet: View {
                 // Right Configuration Form
                 Form {
                     titleSection
-                    coverStyleSection
-                    coverColorSection
+                    customPhotoCoverSection
+                    coverBadgeSection
+                    if customCoverImage == nil {
+                        coverStyleSection
+                        coverColorSection
+                    }
                     paperTemplateSection
                     paperColorAndSizeSection
                 }
@@ -108,9 +154,14 @@ public struct CreateNotebookSheet: View {
 
                     NotebookCoverView(
                         title: resolvedTitle,
+                        subtitle: coverSubtitle,
+                        badgeSymbol: coverBadgeSymbol,
                         coverStyle: coverStyle,
                         primaryColorHex: coverColorHex,
                         accentColorHex: coverAccentColorHex,
+                        customCoverImage: customCoverImage,
+                        showTitleOverlayOnCustomImage: customCoverShowTitleOverlay,
+                        customCoverDimOpacity: customCoverDimOpacity,
                         paperTemplate: paperTemplate,
                         pageCount: editingNotebook?.pageCount ?? 1,
                         isFavorite: editingNotebook?.isFavorite ?? false,
@@ -119,6 +170,7 @@ public struct CreateNotebookSheet: View {
                     .frame(width: 170)
                     .animation(.spring(response: 0.32, dampingFraction: 0.8), value: coverStyle)
                     .animation(.easeInOut(duration: 0.2), value: coverColorHex)
+                    .animation(.easeInOut(duration: 0.2), value: customCoverImage != nil)
                 }
 
                 Divider()
@@ -165,9 +217,12 @@ public struct CreateNotebookSheet: View {
     // MARK: - Form Sections
 
     private var titleSection: some View {
-        Section("笔记本名称") {
+        Section("笔记本名称与副标题") {
             TextField("输入笔记本标题，例如：线性代数笔记", text: $title)
                 .font(.body)
+
+            TextField("可选副标题，例如：2026 春季学期 / 期末冲刺", text: $coverSubtitle)
+                .font(.subheadline)
 
             if !isEditing {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -183,6 +238,104 @@ public struct CreateNotebookSheet: View {
                     }
                     .padding(.vertical, 2)
                 }
+            }
+        }
+    }
+
+    private var customPhotoCoverSection: some View {
+        Section("自定义图片封面") {
+            PhotosPicker(
+                selection: $selectedCoverPhotoItem,
+                matching: .images,
+                photoLibrary: .shared()
+            ) {
+                HStack(spacing: 10) {
+                    Image(systemName: "photo.badge.plus")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(customCoverImage == nil ? "从相册上传自定义封面图片" : "更换相册封面图片")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("支持任意高清照片或壁纸作为硬壳封面")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.vertical, 2)
+            }
+            .onChange(of: selectedCoverPhotoItem) { _, newItem in
+                guard let newItem else { return }
+                Task {
+                    if let data = try? await newItem.loadTransferable(type: Data.self),
+                       let image = UIImage(data: data) {
+                        await MainActor.run {
+                            customCoverImage = image
+                            didModifyCustomCoverImage = true
+                        }
+                    }
+                    selectedCoverPhotoItem = nil
+                }
+            }
+
+            if customCoverImage != nil {
+                Toggle("在图片封面上显示毛玻璃标题卡片", isOn: $customCoverShowTitleOverlay)
+
+                HStack(spacing: 10) {
+                    Text("暗角遮罩")
+                        .font(.subheadline)
+                    Slider(value: $customCoverDimOpacity, in: 0...0.6, step: 0.02)
+                    Text("\(Int(round(customCoverDimOpacity * 100)))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 38, alignment: .trailing)
+                }
+
+                Button(role: .destructive) {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        customCoverImage = nil
+                        didModifyCustomCoverImage = true
+                    }
+                } label: {
+                    Label("移除图片，改用内置配色/纹理封面", systemImage: "arrow.uturn.backward")
+                }
+            }
+        }
+    }
+
+    private var coverBadgeSection: some View {
+        Section("封面徽标图标（可选）") {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(badgeSymbolOptions, id: \.self) { symbol in
+                        let isSelected = (coverBadgeSymbol == symbol)
+                        Button {
+                            coverBadgeSymbol = symbol
+                        } label: {
+                            Group {
+                                if symbol.isEmpty {
+                                    Text("无")
+                                        .font(.caption.weight(.semibold))
+                                } else {
+                                    Image(systemName: symbol)
+                                        .font(.body)
+                                }
+                            }
+                            .foregroundStyle(isSelected ? .white : .primary)
+                            .frame(width: 38, height: 34)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(isSelected ? Color.accentColor : Color(uiColor: .tertiarySystemGroupedBackground))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
             }
         }
     }
@@ -353,13 +506,29 @@ public struct CreateNotebookSheet: View {
 
         if let notebook = editingNotebook {
             notebook.title = resolvedTitle
+            notebook.coverSubtitle = coverSubtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            notebook.coverBadgeSymbol = coverBadgeSymbol
             notebook.coverStyle = coverStyle
             notebook.coverColorHex = coverColorHex
             notebook.coverAccentColorHex = coverAccentColorHex
+            notebook.customCoverShowTitleOverlay = customCoverShowTitleOverlay
+            notebook.customCoverDimOpacity = customCoverDimOpacity
             notebook.defaultPaperTemplate = paperTemplate
             notebook.defaultPaperColor = paperColor
             notebook.defaultPageSize = pageSize
             notebook.updatedAt = now
+
+            if didModifyCustomCoverImage {
+                if let oldFile = notebook.customCoverImageFileName {
+                    NoteStorageManager.shared.deleteCustomCoverImage(fileName: oldFile, in: notebook.id)
+                }
+                if let newImage = customCoverImage,
+                   let savedFile = try? NoteStorageManager.shared.saveCustomCoverImage(newImage, for: notebook.id) {
+                    notebook.customCoverImageFileName = savedFile
+                } else {
+                    notebook.customCoverImageFileName = nil
+                }
+            }
 
             if applyPaperToExistingPages {
                 for page in notebook.pages where !page.hasPDFBackground {
@@ -385,6 +554,11 @@ public struct CreateNotebookSheet: View {
             coverStyle: coverStyle,
             coverColorHex: coverColorHex,
             coverAccentColorHex: coverAccentColorHex,
+            customCoverImageFileName: nil,
+            coverSubtitle: coverSubtitle.trimmingCharacters(in: .whitespacesAndNewlines),
+            coverBadgeSymbol: coverBadgeSymbol,
+            customCoverShowTitleOverlay: customCoverShowTitleOverlay,
+            customCoverDimOpacity: customCoverDimOpacity,
             defaultPaperTemplate: paperTemplate,
             defaultPaperColor: paperColor,
             defaultPageSize: pageSize,
@@ -393,6 +567,10 @@ public struct CreateNotebookSheet: View {
             createdAt: now,
             updatedAt: now
         )
+        if let customCoverImage,
+           let savedFile = try? NoteStorageManager.shared.saveCustomCoverImage(customCoverImage, for: newNotebook.id) {
+            newNotebook.customCoverImageFileName = savedFile
+        }
         modelContext.insert(newNotebook)
 
         let firstPage = NotePage(

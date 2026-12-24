@@ -5,9 +5,14 @@ import UIKit
 /// automatic foreground contrast adaptation, spine detailing, and stacked page edge thickness.
 public struct NotebookCoverView: View {
     public let title: String
+    public let subtitle: String
+    public let badgeSymbol: String
     public let coverStyle: CoverStyle
     public let primaryColorHex: String
     public let accentColorHex: String
+    public let customCoverImage: UIImage?
+    public let showTitleOverlayOnCustomImage: Bool
+    public let customCoverDimOpacity: Double
     public let paperTemplate: PaperTemplate
     public let pageCount: Int
     public let isFavorite: Bool
@@ -15,18 +20,28 @@ public struct NotebookCoverView: View {
 
     public init(
         title: String,
+        subtitle: String = "",
+        badgeSymbol: String = "",
         coverStyle: CoverStyle,
         primaryColorHex: String,
         accentColorHex: String,
+        customCoverImage: UIImage? = nil,
+        showTitleOverlayOnCustomImage: Bool = true,
+        customCoverDimOpacity: Double = 0.18,
         paperTemplate: PaperTemplate,
         pageCount: Int = 1,
         isFavorite: Bool = false,
         showsBadges: Bool = true
     ) {
         self.title = title
+        self.subtitle = subtitle
+        self.badgeSymbol = badgeSymbol
         self.coverStyle = coverStyle
         self.primaryColorHex = primaryColorHex
         self.accentColorHex = accentColorHex
+        self.customCoverImage = customCoverImage
+        self.showTitleOverlayOnCustomImage = showTitleOverlayOnCustomImage
+        self.customCoverDimOpacity = customCoverDimOpacity
         self.paperTemplate = paperTemplate
         self.pageCount = pageCount
         self.isFavorite = isFavorite
@@ -34,11 +49,22 @@ public struct NotebookCoverView: View {
     }
 
     public init(notebook: Notebook, showsBadges: Bool = true) {
+        let loadedCover: UIImage? = {
+            guard let fileName = notebook.customCoverImageFileName, !fileName.isEmpty else {
+                return nil
+            }
+            return NoteStorageManager.shared.loadCustomCoverImage(fileName: fileName, in: notebook.id)
+        }()
         self.init(
             title: notebook.title,
+            subtitle: notebook.coverSubtitle,
+            badgeSymbol: notebook.coverBadgeSymbol,
             coverStyle: notebook.coverStyle,
             primaryColorHex: notebook.coverColorHex,
             accentColorHex: notebook.coverAccentColorHex,
+            customCoverImage: loadedCover,
+            showTitleOverlayOnCustomImage: notebook.customCoverShowTitleOverlay,
+            customCoverDimOpacity: notebook.customCoverDimOpacity,
             paperTemplate: notebook.defaultPaperTemplate,
             pageCount: notebook.pageCount,
             isFavorite: notebook.isFavorite,
@@ -124,6 +150,33 @@ public struct NotebookCoverView: View {
 
     @ViewBuilder
     private func coverSurface(width: CGFloat, height: CGFloat) -> some View {
+        if let customCoverImage {
+            ZStack(alignment: .leading) {
+                Image(uiImage: customCoverImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFill()
+                    .frame(width: max(20, width), height: max(20, height))
+                    .clipped()
+
+                // Subtle adjustable scrim for title legibility
+                Color.black.opacity(max(0, min(0.65, customCoverDimOpacity)))
+
+                // Realistic hardcover spine crease shadow along left edge
+                LinearGradient(
+                    colors: [Color.black.opacity(0.32), Color.white.opacity(0.16), Color.clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: max(12, width * 0.09))
+            }
+        } else {
+            presetCoverSurface(width: width, height: height)
+        }
+    }
+
+    @ViewBuilder
+    private func presetCoverSurface(width: CGFloat, height: CGFloat) -> some View {
         switch coverStyle {
         case .classic:
             ZStack(alignment: .leading) {
@@ -289,7 +342,9 @@ public struct NotebookCoverView: View {
     @ViewBuilder
     private func coverContentOverlay(width: CGFloat, height: CGFloat) -> some View {
         let isCompact = width < 130
-        let leftInset: CGFloat = (coverStyle == .classic) ? max(22, width * 0.19) : max(12, width * 0.10)
+        let leftInset: CGFloat = (customCoverImage == nil && coverStyle == .classic) ? max(22, width * 0.19) : max(12, width * 0.10)
+        let cleanSubtitle = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSymbol = badgeSymbol.trimmingCharacters(in: .whitespacesAndNewlines)
 
         VStack(alignment: .leading, spacing: 6) {
             // Top badges row
@@ -305,26 +360,78 @@ public struct NotebookCoverView: View {
                     Spacer()
                     Text("\(pageCount) 页")
                         .font(.system(size: isCompact ? 9 : 11, weight: .semibold, design: .rounded))
-                        .foregroundStyle(titleTextColor.opacity(0.92))
+                        .foregroundStyle((customCoverImage != nil ? Color.white : titleTextColor).opacity(0.94))
                         .padding(.horizontal, isCompact ? 6 : 8)
                         .padding(.vertical, 3)
                         .background(
                             Capsule()
-                                .fill(isLightCover ? Color.black.opacity(0.08) : Color.black.opacity(0.24))
+                                .fill(
+                                    customCoverImage != nil
+                                        ? Color.black.opacity(0.42)
+                                        : (isLightCover ? Color.black.opacity(0.08) : Color.black.opacity(0.24))
+                                )
                         )
                 }
             }
 
             Spacer(minLength: 4)
 
-            // Title plate / typography customized by cover style
-            if coverStyle == .classic || coverStyle == .leather {
+            if customCoverImage != nil {
+                if showTitleOverlayOnCustomImage {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            if !cleanSymbol.isEmpty {
+                                Image(systemName: cleanSymbol)
+                                    .font(.system(size: isCompact ? 11 : 14, weight: .semibold))
+                                    .foregroundStyle(.white)
+                            }
+                            Text(title.isEmpty ? "未命名笔记本" : title)
+                                .font(.system(size: isCompact ? 12 : 16, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
+
+                        if !cleanSubtitle.isEmpty {
+                            Text(cleanSubtitle)
+                                .font(.system(size: isCompact ? 9 : 11, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.86))
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, isCompact ? 8 : 11)
+                    .padding(.vertical, isCompact ? 7 : 9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(.ultraThinMaterial)
+                            .environment(\.colorScheme, .dark)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8)
+                    )
+                }
+            } else if coverStyle == .classic || coverStyle == .leather {
                 VStack(alignment: .leading, spacing: 4) {
+                    if !cleanSymbol.isEmpty {
+                        Image(systemName: cleanSymbol)
+                            .font(.system(size: isCompact ? 11 : 14, weight: .semibold))
+                            .foregroundStyle(Color(hex: accentColorHex))
+                    }
+
                     Text(title.isEmpty ? "未命名笔记本" : title)
                         .font(.system(size: isCompact ? 12 : 16, weight: .bold, design: .serif))
                         .foregroundStyle(Color(hex: "#1E222B"))
                         .lineLimit(3)
                         .multilineTextAlignment(.leading)
+
+                    if !cleanSubtitle.isEmpty {
+                        Text(cleanSubtitle)
+                            .font(.system(size: isCompact ? 8 : 10, weight: .medium))
+                            .foregroundStyle(Color(hex: "#525866"))
+                            .lineLimit(1)
+                    }
 
                     Rectangle()
                         .fill(Color(hex: accentColorHex).opacity(0.45))
@@ -348,6 +455,12 @@ public struct NotebookCoverView: View {
                 )
             } else {
                 VStack(alignment: .leading, spacing: 4) {
+                    if !cleanSymbol.isEmpty {
+                        Image(systemName: cleanSymbol)
+                            .font(.system(size: isCompact ? 13 : 17, weight: .semibold))
+                            .foregroundStyle(titleTextColor.opacity(0.92))
+                    }
+
                     Text(title.isEmpty ? "未命名笔记本" : title)
                         .font(.system(size: isCompact ? 13 : 17, weight: .bold, design: .rounded))
                         .foregroundStyle(titleTextColor)
@@ -355,13 +468,20 @@ public struct NotebookCoverView: View {
                         .multilineTextAlignment(.leading)
                         .shadow(color: isLightCover ? .clear : Color.black.opacity(0.22), radius: 2, y: 1)
 
+                    if !cleanSubtitle.isEmpty {
+                        Text(cleanSubtitle)
+                            .font(.system(size: isCompact ? 9 : 11, weight: .medium))
+                            .foregroundStyle(titleTextColor.opacity(0.84))
+                            .lineLimit(1)
+                    }
+
                     HStack(spacing: 4) {
                         Image(systemName: paperTemplate.symbolName)
                             .font(.system(size: isCompact ? 8 : 10))
                         Text(paperTemplate.displayName)
                             .font(.system(size: isCompact ? 9 : 11, weight: .medium))
                     }
-                    .foregroundStyle(titleTextColor.opacity(0.84))
+                    .foregroundStyle(titleTextColor.opacity(0.80))
                 }
                 .padding(.horizontal, coverStyle == .gradient ? 10 : 0)
                 .padding(.vertical, coverStyle == .gradient ? 8 : 0)
