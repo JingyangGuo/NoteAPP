@@ -142,6 +142,11 @@ public final class StudyTapeDrawingOverlayView: UIView {
     // MARK: - Touch Handling (Apple Pencil Pro & Optional Finger)
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // Yield immediately to two-finger pinch zoom / pan
+        if (event?.allTouches?.count ?? touches.count) >= 2 {
+            resetActiveStroke()
+            return
+        }
         guard let touch = touches.first else { return }
         if !allowsFingerDrawing && touch.type != .pencil {
             return
@@ -159,6 +164,10 @@ public final class StudyTapeDrawingOverlayView: UIView {
     }
 
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if (event?.allTouches?.count ?? touches.count) >= 2 {
+            resetActiveStroke()
+            return
+        }
         guard isDrawingActive, let touch = touches.first, let origin = startPoint else { return }
 
         let current = touch.preciseLocation(in: self)

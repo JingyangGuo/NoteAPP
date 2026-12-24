@@ -1,0 +1,352 @@
+import SwiftUI
+import UIKit
+
+/// Active Recall Flashcard Study Deck (#6 闪卡/遮挡记忆模式).
+/// Automatically collects all pages containing Study Tapes or Bookmarks in the notebook,
+/// hides all tapes for self-testing, lets users tap individual tapes to reveal answers,
+/// and tracks Forgotten / Shaky / Mastered spaced-repetition grades.
+public struct ActiveRecallDeckSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    public let notebook: Notebook
+    public let onJumpToPage: (NotePage) -> Void
+
+    @State private var recallStore = ActiveRecallStore.shared
+    @State private var deckQueue: [NotePage] = []
+    @State private var currentIndex: Int = 0
+    @State private var overlayForCurrentCard: PageOverlayState = .empty
+    @State private var baseImageWithoutTapes: UIImage?
+    @State private var sessionCounts: [RecallMasteryGrade: Int] = [:]
+    @State private var isSessionFinished: Bool = false
+
+    public init(
+        notebook: Notebook,
+        onJumpToPage: @escaping (NotePage) -> Void
+    ) {
+        self.notebook = notebook
+        self.onJumpToPage = onJumpToPage
+    }
+
+    private var currentCardPage: NotePage? {
+        guard currentIndex >= 0 && currentIndex < deckQueue.count else { return nil }
+        return deckQueue[currentIndex]
+    }
+
+    public var body: some View {
+        NavigationStack {
+            Group {
+                if deckQueue.isEmpty {
+                    ContentUnavailableView(
+                        "暂无可复习页面",
+                        systemImage: "brain.head.profile",
+                        description: Text("请先在笔记页面上添加学习胶带或书签，即可一键生成遮挡记忆卡组。")
+                    )
+                } else if isSessionFinished {
+                    sessionSummaryView
+                } else if let page = currentCardPage {
+                    activeCardStudyView(for: page)
+                }
+            }
+            .navigationTitle("闪卡遮挡记忆 · \(notebook.title)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("退出复习") { dismiss() }
+                }
+                if let page = currentCardPage, !isSessionFinished {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            onJumpToPage(page)
+                            dismiss()
+                        } label: {
+                            Label("去编辑此页", systemImage: "pencil.and.scribble")
+                        }
+                    }
+                }
+            }
+            .onAppear {
+                buildInitialDeck()
+            }
+        }
+        .frame(minWidth: 740, minHeight: 620)
+    }
+
+    // MARK: - Active Flashcard Study Stage
+
+    private func activeCardStudyView(for page: NotePage) -> some View {
+        VStack(spacing: 0) {
+            // Top progress & mastery bar
+            HStack(spacing: 14) {
+                ProgressView(value: Double(currentIndex + 1), total: Double(max(1, deckQueue.count)))
+                    .tint(.accentColor)
+
+                Text("卡片 \(currentIndex + 1) / \(deckQueue.count)")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                Text(page.displayTitle)
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.secondary.opacity(0.14), in: Capsule())
+
+                if let existingRecord = recallStore.record(for: page.id) {
+                    Label(
+                        "上次：\(existingRecord.lastGrade.displayName)（第 \(existingRecord.reviewCount) 次）",
+                        systemImage: existingRecord.lastGrade.symbolName
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color(hex: existingRecord.lastGrade.colorHex))
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background(Color(uiColor: .secondarySystemGroupedBackground))
+
+            Divider()
+
+            // Interactive Page Card with tappable Study Tapes
+            GeometryReader { geo in
+                let aspect = max(0.5, min(1.8, page.pageSize.width / max(1, page.pageSize.height)))
+                let maxW = max(240, geo.size.width - 44)
+                let maxH = max(240, geo.size.height - 32)
+                let fittedW = min(maxW, maxH * aspect)
+                let fittedH = fittedW / aspect
+
+                ZStack {
+                    if let baseImageWithoutTapes {
+                        Image(uiImage: baseImageWithoutTapes)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: fittedW, height: fittedH)
+                    } else {
+                        PaperTemplatePreviewView(
+                            template: page.paperTemplate,
+                            paperColor: page.paperColor,
+                            aspectRatio: aspect
+                        )
+                        .frame(width: fittedW, height: fittedH)
+                    }
+
+                    // Interactive tappable Study Tapes layered over the page
+                    if !overlayForCurrentCard.tapes.isEmpty {
+                        let scaleX = fittedW / max(1, page.pageSize.width)
+                        let scaleY = fittedH / max(1, page.pageSize.height)
+
+                        ZStack(alignment: .topLeading) {
+                            ForEach(overlayForCurrentCard.tapes) { tape in
+                                let bbox = tape.boundingRect
+                                RecallInteractiveTapeStrip(tape: tape)
+                                    .frame(width: max(20, bbox.width * scaleX), height: max(20, bbox.height * scaleY))
+                                    .position(x: bbox.midX * scaleX, y: bbox.midY * scaleY)
+                                    .onTapGesture {
+                                        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                                            _ = overlayForCurrentCard.toggleTape(id: tape.id)
+                                        }
+                                        HapticFeedbackEngine.shared.studyTapeToggled(isRevealed: !tape.isRevealed, at: .zero)
+                                    }
+                            }
+                        }
+                        .frame(width: fittedW, height: fittedH)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .shadow(color: Color.black.opacity(0.16), radius: 14, x: 0, y: 6)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+
+            Divider()
+
+            // Bottom Self-Test Controls & 3-Grade Spaced Repetition Actions
+            VStack(spacing: 12) {
+                if !overlayForCurrentCard.tapes.isEmpty {
+                    HStack(spacing: 12) {
+                        Text("轻点任意学习胶带逐条核对答案（共 \(overlayForCurrentCard.tapes.count) 条）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                overlayForCurrentCard.setAllTapesRevealed(!overlayForCurrentCard.areAllTapesRevealed)
+                            }
+                            HapticFeedbackEngine.shared.toolSelected()
+                        } label: {
+                            Label(
+                                overlayForCurrentCard.areAllTapesRevealed ? "全部重新遮挡" : "显示本页全部答案",
+                                systemImage: overlayForCurrentCard.areAllTapesRevealed ? "eye.slash" : "eye"
+                            )
+                            .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.orange)
+                        .controlSize(.small)
+                    }
+                }
+
+                HStack(spacing: 14) {
+                    ForEach(RecallMasteryGrade.allCases) { grade in
+                        Button {
+                            submitGrade(grade, for: page)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: grade.symbolName)
+                                Text(grade.displayName)
+                                    .fontWeight(.semibold)
+                            }
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(Color(hex: grade.colorHex), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(16)
+            .background(Color(uiColor: .secondarySystemGroupedBackground))
+        }
+    }
+
+    // MARK: - Summary View
+
+    private var sessionSummaryView: some View {
+        VStack(spacing: 22) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.system(size: 56))
+                .foregroundStyle(.green)
+
+            Text("本轮主动回忆复习完成！")
+                .font(.title2.weight(.bold))
+
+            HStack(spacing: 18) {
+                ForEach(RecallMasteryGrade.allCases) { grade in
+                    VStack(spacing: 6) {
+                        Text("\(sessionCounts[grade, default: 0])")
+                            .font(.title.monospacedDigit().weight(.bold))
+                            .foregroundStyle(Color(hex: grade.colorHex))
+                        Label(grade.displayName, systemImage: grade.symbolName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(width: 110)
+                    .padding(.vertical, 14)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                }
+            }
+
+            HStack(spacing: 12) {
+                Button("再来一轮复习") {
+                    buildInitialDeck()
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button("返回笔记") {
+                    dismiss()
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: .systemGroupedBackground))
+    }
+
+    // MARK: - Deck Loading & Grading Logic
+
+    private func buildInitialDeck() {
+        let storage = NoteStorageManager.shared
+        let allPages = notebook.sortedPages
+        var prioritized: [NotePage] = []
+
+        for page in allPages {
+            let overlay = storage.loadOverlayState(for: page.id, in: notebook.id, fileName: page.elementsFileName)
+            if !overlay.tapes.isEmpty || page.isBookmarked {
+                prioritized.append(page)
+            }
+        }
+
+        deckQueue = prioritized.isEmpty ? allPages : prioritized
+        currentIndex = 0
+        sessionCounts = [:]
+        isSessionFinished = false
+        loadCurrentCardData()
+    }
+
+    private func loadCurrentCardData() {
+        guard let page = currentCardPage, let snapshot = PageThumbnailSnapshot(page: page) else {
+            baseImageWithoutTapes = nil
+            overlayForCurrentCard = .empty
+            return
+        }
+
+        let storage = NoteStorageManager.shared
+        let drawing = storage.loadDrawing(for: page.id, in: notebook.id, fileName: page.drawingFileName)
+        var overlay = storage.loadOverlayState(for: page.id, in: notebook.id, fileName: page.elementsFileName)
+        // Always start every flashcard with all Study Tapes masked (opaque) for active recall!
+        overlay.setAllTapesRevealed(false)
+        overlayForCurrentCard = overlay
+
+        // Render base page image WITHOUT tapes (tapes are overlaid interactively above)
+        var overlayWithoutTapes = overlay
+        overlayWithoutTapes.tapes = []
+        baseImageWithoutTapes = PageThumbnailGenerator.compositeThumbnail(
+            snapshot: snapshot,
+            drawing: drawing,
+            overlayState: overlayWithoutTapes,
+            maxDimension: 1200,
+            storage: storage
+        )
+    }
+
+    private func submitGrade(_ grade: RecallMasteryGrade, for page: NotePage) {
+        recallStore.submitGrade(grade, for: page.id)
+        sessionCounts[grade, default: 0] += 1
+        HapticFeedbackEngine.shared.toolSelected()
+
+        // Spaced repetition: forgotten cards get re-queued cleanly at the end of this session!
+        if grade == .forgotten && deckQueue.count < 60 {
+            deckQueue.append(page)
+        }
+
+        if currentIndex + 1 < deckQueue.count {
+            currentIndex += 1
+            loadCurrentCardData()
+        } else {
+            isSessionFinished = true
+        }
+    }
+}
+
+/// Interactive individual tape visual rendered inside `ActiveRecallDeckSheet`.
+private struct RecallInteractiveTapeStrip: View {
+    let tape: StudyTapeItem
+
+    var body: some View {
+        GeometryReader { proxy in
+            let image = renderSingleTape(size: proxy.size)
+            Image(uiImage: image)
+                .resizable()
+                .opacity(tape.displayOpacity)
+        }
+    }
+
+    private func renderSingleTape(size: CGSize) -> UIImage {
+        let safeSize = CGSize(width: max(8, size.width), height: max(8, size.height))
+        let bbox = tape.boundingRect
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 2.0
+        fmt.opaque = false
+
+        return UIGraphicsImageRenderer(size: safeSize, format: fmt).image { rendererCtx in
+            let ctx = rendererCtx.cgContext
+            ctx.scaleBy(
+                x: safeSize.width / max(1, bbox.width),
+                y: safeSize.height / max(1, bbox.height)
+            )
+            var localTape = tape
+            localTape.isRevealed = false
+            localTape.translate(dx: -Double(bbox.origin.x), dy: -Double(bbox.origin.y))
+            PageThumbnailGenerator.drawStudyTape(localTape, in: ctx)
+        }
+    }
+}

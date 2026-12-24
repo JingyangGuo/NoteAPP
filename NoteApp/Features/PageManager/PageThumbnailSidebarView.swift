@@ -12,11 +12,13 @@ private enum PageSidebarFilter: String, CaseIterable, Identifiable {
 private enum PageSidebarSheet: Identifiable {
     case addPage(anchorIndex: Int)
     case editTemplate(NotePage)
+    case editPageTags(NotePage)
 
     var id: String {
         switch self {
         case .addPage(let index): return "addPage-\(index)"
         case .editTemplate(let page): return "editTemplate-\(page.id.uuidString)"
+        case .editPageTags(let page): return "editPageTags-\(page.id.uuidString)"
         }
     }
 }
@@ -112,6 +114,9 @@ public struct PageThumbnailSidebarView: View {
                                         renamingPage = page
                                         renameDraftTitle = page.title
                                     },
+                                    onEditTags: {
+                                        activeSheet = .editPageTags(page)
+                                    },
                                     onMoveUp: {
                                         movePage(page, offset: -1)
                                     },
@@ -174,6 +179,17 @@ public struct PageThumbnailSidebarView: View {
                         localRefreshToken = UUID()
                     }
                 )
+            case .editPageTags(let page):
+                TagEditorSheet(
+                    title: page.displayTitle,
+                    initialTags: page.tags,
+                    suggestedPool: notebook.tags
+                ) { updatedTags in
+                    page.tags = updatedTags
+                    page.updatedAt = Date()
+                    notebook.updatedAt = Date()
+                    try? modelContext.save()
+                }
             }
         }
         .alert(
@@ -210,7 +226,7 @@ public struct PageThumbnailSidebarView: View {
                 pagePendingDelete = nil
             }
         } message: { _ in
-            Text("该页的手写笔迹、学习胶带、文本框和媒体附件将被永久删除。")
+            Text("该页将移入「最近删除」回收站保留 30 天，期间可随时恢复。")
         }
     }
 
@@ -404,21 +420,14 @@ public struct PageThumbnailSidebarView: View {
         }
 
         let deletedID = page.id
-        let notebookID = notebook.id
 
-        // Move active selection to an adjacent remaining page before deleting
+        // Move active selection to an adjacent remaining page before soft-deleting
         if selectedPageID == deletedID {
             let fallbackIndex = (removeIndex > 0) ? (removeIndex - 1) : 1
             selectedPageID = ordered[fallbackIndex].id
         }
 
-        ordered.remove(at: removeIndex)
-        NoteStorageManager.shared.deletePageStorage(pageID: deletedID, in: notebookID)
-        modelContext.delete(page)
-        notebook.reindexPages(using: ordered)
-        notebook.updatedAt = Date()
-        try? modelContext.save()
-
+        TrashBinManager.movePageToTrash(page, in: modelContext)
         UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
     }
 }
@@ -440,6 +449,7 @@ private struct PageThumbnailCardView: View {
     let onDuplicate: () -> Void
     let onEditTemplate: () -> Void
     let onRename: () -> Void
+    let onEditTags: () -> Void
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
     let onDelete: () -> Void
@@ -557,6 +567,22 @@ private struct PageThumbnailCardView: View {
                 }
             }
             .frame(maxWidth: 168)
+
+            if !page.tags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(page.tags.prefix(3), id: \.self) { tag in
+                            Text("#\(tag)")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.indigo)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.indigo.opacity(0.12), in: Capsule())
+                        }
+                    }
+                }
+                .frame(maxWidth: 168, alignment: .leading)
+            }
         }
         .padding(.vertical, 4)
         .contextMenu {
@@ -580,6 +606,9 @@ private struct PageThumbnailCardView: View {
         }
         Button(action: onRename) {
             Label("重命名页面标题", systemImage: "pencil")
+        }
+        Button(action: onEditTags) {
+            Label("管理页面标签 (#Tag)", systemImage: "tag")
         }
         Button(action: onToggleBookmark) {
             Label(page.isBookmarked ? "取消书签" : "添加书签", systemImage: page.isBookmarked ? "bookmark.slash" : "bookmark")

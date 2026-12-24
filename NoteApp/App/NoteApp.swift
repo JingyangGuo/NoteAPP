@@ -59,5 +59,11 @@ private struct RootAppShellView: View {
         .onOpenURL { url in
             router.handleIncomingURL(url, in: modelContext)
         }
+        .onAppear {
+            TrashBinManager.purgeExpiredItems(in: modelContext)
+            Task {
+                await CloudBackupManager.shared.performAutoBackupIfDue(in: modelContext)
+            }
+        }
     }
 }

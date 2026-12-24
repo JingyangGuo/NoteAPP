@@ -263,6 +263,7 @@ public struct AddPageTemplateSheet: View {
         if let editingPage {
             editingPage.paperTemplate = paperTemplate
             editingPage.paperColor = paperColor
+            editingPage.customTemplateID = nil
             editingPage.title = cleanedTitle
             editingPage.updatedAt = now
             notebook.updatedAt = now

@@ -12,6 +12,7 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
 
     public private(set) var activeAudioID: UUID?
     public private(set) var activeTitle: String = ""
+    public private(set) var activeMarkers: [AudioTimestampMarker] = []
     public private(set) var isPlaying: Bool = false
     public private(set) var currentTime: TimeInterval = 0
     public private(set) var duration: TimeInterval = 0
@@ -65,6 +66,7 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
             player = audioPlayer
             activeAudioID = element.id
             activeTitle = element.title
+            activeMarkers = element.markers ?? []
             duration = max(audioPlayer.duration, element.durationSeconds)
             currentTime = 0
 
@@ -101,6 +103,7 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
         player = nil
         activeAudioID = nil
         activeTitle = ""
+        activeMarkers = []
         isPlaying = false
         currentTime = 0
         duration = 0
@@ -112,6 +115,13 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
         let targetTime = clamped * duration
         player.currentTime = targetTime
         currentTime = targetTime
+    }
+
+    public func seek(toTime seconds: TimeInterval) {
+        guard let player, duration > 0 else { return }
+        let clamped = max(0, min(duration - 0.1, seconds))
+        player.currentTime = clamped
+        currentTime = clamped
     }
 
     public func skip(by deltaSeconds: TimeInterval) {

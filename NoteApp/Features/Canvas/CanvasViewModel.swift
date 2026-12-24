@@ -11,6 +11,49 @@ public enum CanvasEditSource: Sendable {
     case overlay
 }
 
+/// Direction used to drive smooth slide-transition animations on horizontal finger page flips.
+public enum PageFlipDirection: Sendable {
+    case next
+    case previous
+}
+
+/// Optional auto-rehide timer for Study Tapes in Review Mode (#8 定时自动遮挡/闪烁复习).
+public enum TapeAutoRehideDelay: Int, CaseIterable, Identifiable, Sendable {
+    case off = 0
+    case threeSeconds = 3
+    case fiveSeconds = 5
+    case eightSeconds = 8
+
+    public var id: Int { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .off: return "关闭"
+        case .threeSeconds: return "3秒"
+        case .fiveSeconds: return "5秒"
+        case .eightSeconds: return "8秒"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "不自动盖回"
+        case .threeSeconds: return "3 秒后自动遮挡"
+        case .fiveSeconds: return "5 秒后自动遮挡"
+        case .eightSeconds: return "8 秒后自动遮挡"
+        }
+    }
+}
+
+/// Imperative commands targeting native `PKCanvasView` Lasso / Shape operations (#1 & #4).
+public enum CanvasInkCommand: Sendable {
+    case copyLassoSelection
+    case cutLassoSelection
+    case pasteIntoPage
+    case recolorStrokes(colorHex: String)
+    case snapLastStrokeToShape
+}
+
 /// Live telemetry reported by Apple Pencil Pro hover & barrel roll hardware.
 public struct PencilTelemetryState: Equatable, Sendable {
     public var isHovering: Bool = false
@@ -51,6 +94,15 @@ public final class CanvasViewModel {
     public var tapeWidth: Double = 32
     public var tapeColorHex: String = StudyTapeColorPreset.allPresets[0].hex
     public var tapePattern: TapePattern = .diagonalStripes
+    public var tapeAutoRehideDelay: TapeAutoRehideDelay = .off
+
+    // Draw & Hold (#1), Laser Pointer (#2), OCR Pen (#15B), and PDF Search Highlights (#11)
+    public var isDrawAndHoldEnabled: Bool = true
+    public var laserStyle: LaserPointerStyle = .fadingTrail
+    public var laserColorHex: String = LaserColorPreset.allPresets[0].hex
+    public var ocrPenStatusMessage: String? = nil
+    public var searchHighlightPageID: UUID? = nil
+    public var activeSearchHighlightRects: [CGRect] = []
 
     // Active PKTool mirror for Radial Palette & Hover Cursor preview
     public var activeInkColorHex: String = "#1D2433"
@@ -81,6 +133,14 @@ public final class CanvasViewModel {
     public var fitToWidthRequestToken: UUID = UUID()
     /// Pending explicit `PKTool` switch triggered from SwiftUI or Radial Palette.
     public var pendingToolRequest: (token: UUID, action: RadialQuickAction)?
+    /// Pending favorite pen slot preset switch (#5 快捷笔盒).
+    public var pendingFavoritePreset: (token: UUID, preset: PenFavoritePreset)?
+    /// Pending native Lasso / Draw & Hold command executed by `HybridCanvasContainerView`.
+    public var pendingInkCommand: (token: UUID, command: CanvasInkCommand)?
+    /// Requested animated slide direction for the next page switch (G2 翻页动画).
+    public var pendingPageFlipDirection: PageFlipDirection?
+    /// Reading layout mode (#12 纵向滚动 / #13 双页并排).
+    public var readingLayout: CanvasReadingLayout = .singlePageHorizontal
     /// Incremented to trigger undo/redo in the UIKit canvas bridge when the top source is `.ink`.
     public var pendingInkUndoToken: UUID?
     public var pendingInkRedoToken: UUID?
@@ -94,6 +154,7 @@ public final class CanvasViewModel {
     public var onRequestImportAudio: (() -> Void)?
     public var onRequestEditImage: ((ImageElement) -> Void)?
     public var onRequestEditRichText: ((RichTextElement) -> Void)?
+    public var onToastMessage: ((String) -> Void)?
 
     // MARK: - Private Storage & Undo Stacks
 
@@ -108,6 +169,8 @@ public final class CanvasViewModel {
     private var drawingSaveTask: Task<Void, Never>?
     private var overlaySaveTask: Task<Void, Never>?
     private var thumbnailTask: Task<Void, Never>?
+    private var ocrIndexTask: Task<Void, Never>?
+    private var tapeAutoRehideTasks: [UUID: Task<Void, Never>] = [:]
 
     public init(storage: NoteStorageManager = .shared) {
         self.storage = storage
@@ -150,6 +213,7 @@ public final class CanvasViewModel {
         }
 
         flushPendingSavesImmediately()
+        cancelAllTapeRehideTasks()
 
         activePage = page
         pageID = page.id
@@ -314,14 +378,153 @@ public final class CanvasViewModel {
         commitOverlayMutation(recordUndo: false) { state in
             newValue = state.toggleTape(id: id)
         }
+        if newValue == true {
+            scheduleAutoRehideIfNeeded(for: id)
+        } else {
+            tapeAutoRehideTasks[id]?.cancel()
+            tapeAutoRehideTasks.removeValue(forKey: id)
+        }
         return newValue
     }
 
     public func setAllStudyTapesRevealed(_ revealed: Bool) {
         guard !overlayState.tapes.isEmpty else { return }
+        cancelAllTapeRehideTasks()
         commitOverlayMutation(recordUndo: false) { state in
             state.setAllTapesRevealed(revealed)
         }
+        if revealed && tapeAutoRehideDelay != .off {
+            for tape in overlayState.tapes {
+                scheduleAutoRehideIfNeeded(for: tape.id)
+            }
+        }
+    }
+
+    private func scheduleAutoRehideIfNeeded(for tapeID: UUID) {
+        tapeAutoRehideTasks[tapeID]?.cancel()
+        let delaySeconds = tapeAutoRehideDelay.rawValue
+        guard delaySeconds > 0 else { return }
+
+        tapeAutoRehideTasks[tapeID] = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delaySeconds))
+            guard !Task.isCancelled, let self else { return }
+            self.commitOverlayMutation(recordUndo: false) { state in
+                if let idx = state.tapes.firstIndex(where: { $0.id == tapeID }), state.tapes[idx].isRevealed {
+                    state.tapes[idx].isRevealed = false
+                }
+            }
+            self.tapeAutoRehideTasks.removeValue(forKey: tapeID)
+            HapticFeedbackEngine.shared.studyTapeToggled(isRevealed: false, at: .zero)
+        }
+    }
+
+    private func cancelAllTapeRehideTasks() {
+        for task in tapeAutoRehideTasks.values { task.cancel() }
+        tapeAutoRehideTasks.removeAll()
+    }
+
+    /// Converts all PencilKit `.marker` highlighter strokes on the current page into fitted Study Tapes (#7A).
+    @discardableResult
+    public func convertHighlighterStrokesToStudyTapes() -> Int {
+        let markerStrokes = currentDrawing.strokes.filter { $0.ink.inkType == .marker }
+        guard !markerStrokes.isEmpty else {
+            onToastMessage?("当前页未检测到荧光笔高亮笔迹")
+            return 0
+        }
+
+        var generatedTapes: [StudyTapeItem] = []
+        var nextZ = overlayState.nextZIndex()
+
+        for stroke in markerStrokes {
+            let path = stroke.path
+            guard path.count >= 2 else { continue }
+            let transform = stroke.transform
+            let strideStep = max(1, path.count / 24)
+
+            var controlPoints: [TapeControlPoint] = []
+            var totalWidth: Double = 0
+            var idx = 0
+            while idx < path.count {
+                let pt = path[idx]
+                controlPoints.append(TapeControlPoint(pt.location.applying(transform)))
+                totalWidth += Double(max(pt.size.width, pt.size.height))
+                idx += strideStep
+            }
+            if path.count > 0 {
+                let last = path[path.count - 1]
+                let lastLoc = last.location.applying(transform)
+                if controlPoints.last?.cgPoint != lastLoc {
+                    controlPoints.append(TapeControlPoint(lastLoc))
+                    totalWidth += Double(max(last.size.width, last.size.height))
+                }
+            }
+
+            guard controlPoints.count >= 2 else { continue }
+            let avgW = totalWidth / Double(max(1, controlPoints.count))
+            let tapeItem = StudyTapeItem(
+                mode: controlPoints.count <= 3 ? .straightLine : .freehand,
+                points: controlPoints,
+                width: max(22, min(80, avgW * 1.15)),
+                colorHex: tapeColorHex,
+                pattern: tapePattern,
+                isRevealed: false,
+                zIndex: nextZ
+            )
+            generatedTapes.append(tapeItem)
+            nextZ += 1
+        }
+
+        guard !generatedTapes.isEmpty else { return 0 }
+        commitOverlayMutation { state in
+            state.tapes.append(contentsOf: generatedTapes)
+        }
+        HapticFeedbackEngine.shared.tapePathCompleted(at: .zero)
+        onToastMessage?("已将 \(generatedTapes.count) 处荧光笔高亮自动转为学习胶带")
+        return generatedTapes.count
+    }
+
+    /// Automatically covers the selected Rich Text box (or all Rich Text boxes) with opaque Study Tapes (#7B).
+    @discardableResult
+    public func coverRichTextWithStudyTapes() -> Int {
+        let targets: [RichTextElement]
+        if let selectedID = selectedElementID,
+           let selectedText = overlayState.textElements.first(where: { $0.id == selectedID }) {
+            targets = [selectedText]
+        } else {
+            targets = overlayState.textElements
+        }
+
+        guard !targets.isEmpty else {
+            onToastMessage?("当前页暂无可覆盖的富文本框")
+            return 0
+        }
+
+        var created: [StudyTapeItem] = []
+        var nextZ = overlayState.nextZIndex()
+
+        for text in targets {
+            let rect = text.transform.unrotatedFrame
+            let start = CGPoint(x: rect.minX + 6, y: rect.midY)
+            let end = CGPoint(x: rect.maxX - 6, y: rect.midY)
+            let tape = StudyTapeItem(
+                mode: .straightLine,
+                points: [TapeControlPoint(start), TapeControlPoint(end)],
+                width: max(28, min(115, Double(rect.height))),
+                colorHex: tapeColorHex,
+                pattern: tapePattern,
+                isRevealed: false,
+                zIndex: nextZ
+            )
+            created.append(tape)
+            nextZ += 1
+        }
+
+        commitOverlayMutation { state in
+            state.tapes.append(contentsOf: created)
+        }
+        HapticFeedbackEngine.shared.tapePathCompleted(at: .zero)
+        onToastMessage?("已用学习胶带自动覆盖 \(created.count) 个富文本框")
+        return created.count
     }
 
     public func toggleAllStudyTapes() {
@@ -390,7 +593,8 @@ public final class CanvasViewModel {
         mediaFileName: String,
         title: String,
         durationSeconds: Double,
-        center: CGPoint
+        center: CGPoint,
+        markers: [AudioTimestampMarker]? = nil
     ) -> AudioElement {
         let element = AudioElement(
             mediaFileName: mediaFileName,
@@ -398,6 +602,7 @@ public final class CanvasViewModel {
             durationSeconds: durationSeconds,
             transform: ElementTransform(center: center, size: CGSize(width: 290, height: 76)),
             accentColorHex: "#2B59C3",
+            markers: markers,
             zIndex: overlayState.nextZIndex()
         )
         commitOverlayMutation { state in
@@ -432,6 +637,69 @@ public final class CanvasViewModel {
         }
         if selectedElementID == id { selectedElementID = nil }
         if editingRichTextID == id { editingRichTextID = nil }
+    }
+
+    // MARK: - Cross-Page Copy / Paste & Ink Commands (#1 & #4)
+
+    public func triggerInkCommand(_ command: CanvasInkCommand) {
+        pendingInkCommand = (UUID(), command)
+    }
+
+    public func copyOverlayElementToClipboard(id: UUID) {
+        if let tape = overlayState.tapes.first(where: { $0.id == id }) {
+            CanvasClipboardManager.shared.copyStudyTape(tape)
+            onToastMessage?("已复制学习胶带（可切换页面后粘贴）")
+        } else if let text = overlayState.textElements.first(where: { $0.id == id }) {
+            CanvasClipboardManager.shared.copyRichText(text)
+            onToastMessage?("已复制富文本框（可切换页面后粘贴）")
+        } else if let img = overlayState.imageElements.first(where: { $0.id == id }),
+                  let notebookID, let pageID {
+            CanvasClipboardManager.shared.copyImage(img, fromNotebookID: notebookID, pageID: pageID)
+            onToastMessage?("已复制图片（可切换页面后粘贴）")
+        }
+    }
+
+    @discardableResult
+    public func pasteOverlayClipboardIfAvailable(at center: CGPoint) -> Bool {
+        guard let payload = CanvasClipboardManager.shared.payload else { return false }
+        switch payload {
+        case .pkDrawingData:
+            return false
+
+        case .studyTape(var tape):
+            let bounds = tape.boundingRect
+            tape.id = UUID()
+            tape.translate(dx: Double(center.x - bounds.midX), dy: Double(center.y - bounds.midY))
+            tape.zIndex = overlayState.nextZIndex()
+            commitOverlayMutation { $0.tapes.append(tape) }
+            selectedElementID = tape.id
+            onToastMessage?("已粘贴学习胶带")
+            return true
+
+        case .richText(var text):
+            text.id = UUID()
+            text.transform.center = CodablePoint(center)
+            text.zIndex = overlayState.nextZIndex()
+            commitOverlayMutation { $0.textElements.append(text) }
+            selectedElementID = text.id
+            onToastMessage?("已粘贴富文本框")
+            return true
+
+        case .image(var img, let srcNotebookID, let srcPageID):
+            guard let targetNotebookID = notebookID, let targetPageID = pageID else { return false }
+            if let sourceUIImage = storage.loadImage(fileName: img.mediaFileName, for: srcPageID, in: srcNotebookID),
+               let newFileName = try? storage.saveImage(sourceUIImage, preserveAlpha: img.mediaFileName.hasSuffix(".png"), for: targetPageID, in: targetNotebookID) {
+                img.id = UUID()
+                img.mediaFileName = newFileName
+                img.transform.center = CodablePoint(center)
+                img.zIndex = overlayState.nextZIndex()
+                commitOverlayMutation { $0.imageElements.append(img) }
+                selectedElementID = img.id
+                onToastMessage?("已粘贴图片")
+                return true
+            }
+            return false
+        }
     }
 
     // MARK: - Unified Undo / Redo
@@ -575,6 +843,27 @@ public final class CanvasViewModel {
         }
     }
 
+    public func applyFavoritePenPreset(_ preset: PenFavoritePreset) {
+        interactionMode = .handwriting
+        isUsingEraser = false
+        isUsingLasso = false
+        isUsingHighlighter = (preset.inkKind == .marker)
+        if preset.inkKind == .marker {
+            activeHighlighterColorHex = preset.colorHex
+            activeHighlighterWidth = CGFloat(preset.width)
+        } else {
+            activeInkColorHex = preset.colorHex
+            activeInkWidth = CGFloat(preset.width)
+        }
+        PenFavoritesStore.shared.activePresetID = preset.id
+        pendingFavoritePreset = (UUID(), preset)
+    }
+
+    public func clearSearchHighlights() {
+        searchHighlightPageID = nil
+        activeSearchHighlightRects = []
+    }
+
     public func requestFitToWidth() {
         fitToWidthRequestToken = UUID()
     }
@@ -601,6 +890,21 @@ public final class CanvasViewModel {
             page.notebook?.updatedAt = Date()
             self.lastSavedAt = Date()
             self.scheduleThumbnailRefresh()
+            self.scheduleBackgroundOCRIndex(for: page)
+        }
+    }
+
+    private func scheduleBackgroundOCRIndex(for page: NotePage) {
+        let drawingSnapshot = currentDrawing
+        ocrIndexTask?.cancel()
+        ocrIndexTask = Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            let recognized = await HandwritingOCRService.recognizeText(from: drawingSnapshot)
+            guard !Task.isCancelled else { return }
+            if page.recognizedTextIndex != recognized {
+                page.recognizedTextIndex = recognized
+            }
         }
     }
 
@@ -629,6 +933,21 @@ public final class CanvasViewModel {
             page.notebook?.updatedAt = Date()
             self.lastSavedAt = Date()
             self.scheduleThumbnailRefresh()
+            self.scheduleBackgroundOCRIndex(for: page)
+        }
+    }
+
+    private func scheduleBackgroundOCRIndex(for page: NotePage) {
+        let drawingSnapshot = currentDrawing
+        ocrIndexTask?.cancel()
+        ocrIndexTask = Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            let recognized = await HandwritingOCRService.recognizeText(from: drawingSnapshot)
+            guard !Task.isCancelled else { return }
+            if page.recognizedTextIndex != recognized {
+                page.recognizedTextIndex = recognized
+            }
         }
     }
 

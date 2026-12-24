@@ -108,7 +108,9 @@ public struct ElementTransform: Codable, Equatable, Hashable, Sendable {
 /// Active interaction mode controlling how touches & Pencil events route between the PKCanvasView layer and the Interactive Overlay layer.
 public enum CanvasInteractionMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case handwriting      // Bottom PKCanvasView active with native PKToolPicker
+    case ocrPen           // Smart scribble-to-text handwriting recognition pen (#15B)
     case studyTape        // Top layer drawing opaque Study Tape strips
+    case laserPointer     // Ephemeral presentation laser pointer (#2)
     case objectSelect     // Top layer selecting, dragging, scaling, rotating, layering elements
     case richText         // Tap to create or edit UITextView rich text boxes
     case review           // Read-only review mode: tap Study Tapes to toggle reveal, tap links, play audio
@@ -118,7 +120,9 @@ public enum CanvasInteractionMode: String, CaseIterable, Identifiable, Codable, 
     public var displayName: String {
         switch self {
         case .handwriting: return "手写"
+        case .ocrPen: return "识字"
         case .studyTape: return "胶带"
+        case .laserPointer: return "激光"
         case .objectSelect: return "对象"
         case .richText: return "文本"
         case .review: return "复习"
@@ -128,7 +132,9 @@ public enum CanvasInteractionMode: String, CaseIterable, Identifiable, Codable, 
     public var symbolName: String {
         switch self {
         case .handwriting: return "pencil.tip"
+        case .ocrPen: return "character.textbox"
         case .studyTape: return "rectangle.fill.on.rectangle.angled.fill"
+        case .laserPointer: return "laser.burst"
         case .objectSelect: return "hand.point.up.left.fill"
         case .richText: return "textbox"
         case .review: return "eye.fill"
@@ -598,7 +604,30 @@ public struct ImageElement: Identifiable, Codable, Equatable, Hashable, Sendable
 
 // MARK: - Audio Attachment Element
 
-/// Draggable embedded mini audio player card referencing a locally imported audio file.
+/// Timestamped page/bookmark marker recorded during live in-app lecture recording (#9 录音同步笔记).
+public struct AudioTimestampMarker: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public var id: UUID
+    public var timestampSeconds: Double
+    public var pageID: UUID
+    public var pageNumber: Int
+    public var label: String
+
+    public init(
+        id: UUID = UUID(),
+        timestampSeconds: Double,
+        pageID: UUID,
+        pageNumber: Int,
+        label: String
+    ) {
+        self.id = id
+        self.timestampSeconds = max(0, timestampSeconds)
+        self.pageID = pageID
+        self.pageNumber = pageNumber
+        self.label = label
+    }
+}
+
+/// Draggable embedded mini audio player card referencing a locally imported or recorded audio file.
 public struct AudioElement: Identifiable, Codable, Equatable, Hashable, Sendable {
     public var id: UUID
     public var mediaFileName: String
@@ -606,6 +635,7 @@ public struct AudioElement: Identifiable, Codable, Equatable, Hashable, Sendable
     public var durationSeconds: Double
     public var transform: ElementTransform
     public var accentColorHex: String
+    public var markers: [AudioTimestampMarker]?
     public var zIndex: Int
     public var isLocked: Bool
     public var createdAt: Date
@@ -617,6 +647,7 @@ public struct AudioElement: Identifiable, Codable, Equatable, Hashable, Sendable
         durationSeconds: Double,
         transform: ElementTransform,
         accentColorHex: String = "#2B59C3",
+        markers: [AudioTimestampMarker]? = nil,
         zIndex: Int = 0,
         isLocked: Bool = false,
         createdAt: Date = Date()
@@ -627,6 +658,7 @@ public struct AudioElement: Identifiable, Codable, Equatable, Hashable, Sendable
         self.durationSeconds = max(0, durationSeconds)
         self.transform = transform
         self.accentColorHex = accentColorHex
+        self.markers = markers
         self.zIndex = zIndex
         self.isLocked = isLocked
         self.createdAt = createdAt

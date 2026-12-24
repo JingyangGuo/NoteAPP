@@ -18,6 +18,7 @@ public struct NotebookWorkspaceView: View {
 
     @State private var canvasViewModel = CanvasViewModel()
     @State private var audioManager = AudioPlayerManager.shared
+    @State private var recorderService = AudioRecorderService.shared
     @State private var isSidebarVisible: Bool = true
     @State private var canvasContainerBox = WeakCanvasContainerBox()
 
@@ -27,6 +28,12 @@ public struct NotebookWorkspaceView: View {
     @State private var activeDocumentImport: DocumentImportKind?
     @State private var editingImageElement: ImageElement?
     @State private var isEditingNotebookCover: Bool = false
+    @State private var isPresentingCustomTemplates: Bool = false
+    @State private var isEditingCurrentPageTags: Bool = false
+    @State private var isPresentingStickerLibrary: Bool = false
+    @State private var isPresentingActiveRecallDeck: Bool = false
+    @State private var isPresentingNotebookSearch: Bool = false
+    @State private var isPresentingPDFExport: Bool = false
     @State private var importErrorMessage: String?
 
     public init(notebook: Notebook, router: NavigationRouter) {
@@ -88,8 +95,46 @@ public struct NotebookWorkspaceView: View {
                 onImportAudio: {
                     activeDocumentImport = .audioAttachment
                 },
+                onOpenStickers: {
+                    isPresentingStickerLibrary = true
+                },
+                onOpenActiveRecall: {
+                    canvasViewModel.flushPendingSavesImmediately()
+                    isPresentingActiveRecallDeck = true
+                },
+                onOpenSearch: {
+                    canvasViewModel.flushPendingSavesImmediately()
+                    isPresentingNotebookSearch = true
+                },
+                onExportPDF: {
+                    canvasViewModel.flushPendingSavesImmediately()
+                    isPresentingPDFExport = true
+                },
+                onStartAudioRecording: {
+                    startLiveSynchronizedRecording()
+                },
+                onStopAudioRecording: {
+                    stopLiveSynchronizedRecording()
+                },
+                onFlagRecordingMarker: {
+                    if let page = activePage {
+                        recorderService.addMarker(
+                            pageID: page.id,
+                            pageNumber: page.pageIndex + 1,
+                            label: "重点 · 第 \(page.pageIndex + 1) 页"
+                        )
+                        HapticFeedbackEngine.shared.toolSelected()
+                        router.showToast("已标记录音重点（第 \(page.pageIndex + 1) 页）")
+                    }
+                },
                 onEditNotebookCover: {
                     isEditingNotebookCover = true
+                },
+                onOpenCustomTemplates: {
+                    isPresentingCustomTemplates = true
+                },
+                onEditCurrentPageTags: {
+                    isEditingCurrentPageTags = true
                 }
             )
 
@@ -119,26 +164,73 @@ public struct NotebookWorkspaceView: View {
                 // Center Hybrid Canvas Stage + Floating Overlays
                 ZStack {
                     if let page = activePage {
-                        HybridCanvasRepresentable(
-                            page: page,
-                            viewModel: canvasViewModel,
-                            activeAudioID: audioManager.activeAudioID,
-                            isAudioPlaying: audioManager.isPlaying,
-                            audioProgress: audioManager.progress,
-                            onToggleAudioPlayback: { audioElement in
-                                toggleAudioPlayback(for: audioElement, on: page)
-                            },
-                            onSwipeNextPage: {
-                                handleFingerSwipeNextPage()
-                            },
-                            onSwipePreviousPage: {
-                                handleFingerSwipePreviousPage()
-                            },
-                            onContainerReady: { container in
-                                canvasContainerBox.container = container
-                            }
-                        )
-                        .ignoresSafeArea(.container, edges: .bottom)
+                        switch canvasViewModel.readingLayout {
+                        case .singlePageHorizontal:
+                            HybridCanvasRepresentable(
+                                page: page,
+                                viewModel: canvasViewModel,
+                                activeAudioID: audioManager.activeAudioID,
+                                isAudioPlaying: audioManager.isPlaying,
+                                audioProgress: audioManager.progress,
+                                onToggleAudioPlayback: { audioElement in
+                                    toggleAudioPlayback(for: audioElement, on: page)
+                                },
+                                onSwipeNextPage: {
+                                    handleFingerSwipeNextPage()
+                                },
+                                onSwipePreviousPage: {
+                                    handleFingerSwipePreviousPage()
+                                },
+                                onContainerReady: { container in
+                                    canvasContainerBox.container = container
+                                }
+                            )
+                            .ignoresSafeArea(.container, edges: .bottom)
+
+                        case .verticalContinuous:
+                            VerticalContinuousCanvasView(
+                                pages: orderedPages,
+                                activePageID: Binding(
+                                    get: { router.activePageID ?? activePage?.id },
+                                    set: { router.activePageID = $0 }
+                                ),
+                                viewModel: canvasViewModel,
+                                activeAudioID: audioManager.activeAudioID,
+                                isAudioPlaying: audioManager.isPlaying,
+                                audioProgress: audioManager.progress,
+                                onToggleAudioPlayback: { audioElement, targetPage in
+                                    toggleAudioPlayback(for: audioElement, on: targetPage)
+                                },
+                                onAppendNewPage: {
+                                    appendNewPageAtEnd()
+                                },
+                                onContainerReady: { container in
+                                    canvasContainerBox.container = container
+                                }
+                            )
+
+                        case .twoPageSpread:
+                            TwoPageSpreadCanvasView(
+                                pages: orderedPages,
+                                activePageID: Binding(
+                                    get: { router.activePageID ?? activePage?.id },
+                                    set: { router.activePageID = $0 }
+                                ),
+                                viewModel: canvasViewModel,
+                                activeAudioID: audioManager.activeAudioID,
+                                isAudioPlaying: audioManager.isPlaying,
+                                audioProgress: audioManager.progress,
+                                onToggleAudioPlayback: { audioElement, targetPage in
+                                    toggleAudioPlayback(for: audioElement, on: targetPage)
+                                },
+                                onAppendNewPage: {
+                                    appendNewPageAtEnd()
+                                },
+                                onContainerReady: { container in
+                                    canvasContainerBox.container = container
+                                }
+                            )
+                        }
                     } else {
                         ContentUnavailableView(
                             "暂无页面",
@@ -167,6 +259,21 @@ public struct NotebookWorkspaceView: View {
                                 .transition(.move(edge: .top).combined(with: .opacity))
                             }
 
+                            if !canvasViewModel.activeSearchHighlightRects.isEmpty && canvasViewModel.searchHighlightPageID == activePage?.id {
+                                Button {
+                                    canvasViewModel.clearSearchHighlights()
+                                } label: {
+                                    Label("清除搜索高亮", systemImage: "xmark.circle.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(.ultraThickMaterial, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.55), lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                            }
+
                             Spacer()
 
                             if let toast = router.toastMessage {
@@ -186,7 +293,10 @@ public struct NotebookWorkspaceView: View {
 
                         Spacer()
                     }
-                    .allowsHitTesting(router.backHistory.last != nil)
+                    .allowsHitTesting(
+                        router.backHistory.last != nil
+                            || (!canvasViewModel.activeSearchHighlightRects.isEmpty && canvasViewModel.searchHighlightPageID == activePage?.id)
+                    )
 
                     // Floating Docked Rich Text Editor Panel (NSAttributedString + Hyperlinks)
                     if let editingText = activeEditingRichTextElement {
@@ -229,13 +339,34 @@ public struct NotebookWorkspaceView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    // Bottom Docked Mini Audio Player Bar
+                    // Bottom Docked Mini Audio Player Bar (with #9 Sync Timestamp Page Jump)
                     if audioManager.activeAudioID != nil && activeEditingRichTextElement == nil {
                         VStack {
+                            if !canvasViewModel.activeSearchHighlightRects.isEmpty && canvasViewModel.searchHighlightPageID == activePage?.id {
+                                Button {
+                                    canvasViewModel.clearSearchHighlights()
+                                } label: {
+                                    Label("清除搜索高亮", systemImage: "xmark.circle.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(.ultraThickMaterial, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.55), lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                            }
+
                             Spacer()
-                            AudioMiniPlayerOverlayView(playerManager: audioManager)
-                                .padding(.bottom, 18)
-                                .padding(.horizontal, 20)
+                            AudioMiniPlayerOverlayView(playerManager: audioManager) { marker in
+                                if orderedPages.contains(where: { $0.id == marker.pageID }) {
+                                    canvasViewModel.flushPendingSavesImmediately()
+                                    router.activePageID = marker.pageID
+                                    router.showToast("已同步跳转至 \(marker.label)")
+                                }
+                            }
+                            .padding(.bottom, 18)
+                            .padding(.horizontal, 20)
                         }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
@@ -256,6 +387,17 @@ public struct NotebookWorkspaceView: View {
         .onChange(of: notebook.id) { _, _ in
             ensureNotebookHasAtLeastOnePage()
             bindCanvasViewModelCallbacks()
+        }
+        .onChange(of: router.activePageID) { _, newPageID in
+            if recorderService.isRecording,
+               let newPageID,
+               let matchedPage = orderedPages.first(where: { $0.id == newPageID }) {
+                recorderService.addMarker(
+                    pageID: matchedPage.id,
+                    pageNumber: matchedPage.pageIndex + 1,
+                    label: "翻至第 \(matchedPage.pageIndex + 1) 页"
+                )
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .inactive || phase == .background {
@@ -329,10 +471,68 @@ public struct NotebookWorkspaceView: View {
                 }
             }
         }
+        .sheet(isPresented: $isPresentingStickerLibrary) {
+            StickerLibrarySheet { stickerImage, stickerName in
+                insertStickerImageOntoCanvas(stickerImage, name: stickerName)
+            }
+        }
+        .sheet(isPresented: $isPresentingActiveRecallDeck) {
+            ActiveRecallDeckSheet(notebook: notebook) { targetPage in
+                router.activePageID = targetPage.id
+            }
+        }
+        .sheet(isPresented: $isPresentingNotebookSearch) {
+            NotebookSearchSheet(
+                notebook: notebook,
+                currentPage: activePage,
+                onSelectResult: { result in
+                    canvasViewModel.flushPendingSavesImmediately()
+                    router.activePageID = result.pageID
+                    canvasViewModel.searchHighlightPageID = result.pageID
+                    canvasViewModel.activeSearchHighlightRects = result.highlightRectsInPageSpace
+                    HapticFeedbackEngine.shared.toolSelected()
+                    router.showToast("已定位至第 \(result.pageNumber) 页（\(result.source.rawValue)）")
+                },
+                onInsertExtractedQuote: { excerpt in
+                    let center = visibleInsertionCenter()
+                    _ = canvasViewModel.createRichTextElement(at: center, initialText: excerpt)
+                    canvasViewModel.editingRichTextID = nil
+                    router.showToast("已将 PDF 摘录插入为富文本框")
+                }
+            )
+        }
+        .sheet(isPresented: $isPresentingPDFExport) {
+            PDFExportSheet(notebook: notebook, currentPage: activePage)
+        }
         .sheet(isPresented: $isEditingNotebookCover) {
             CreateNotebookSheet(editingNotebook: notebook) { _ in
                 canvasViewModel.thumbnailRefreshToken = UUID()
                 router.showToast("已更新笔记本封面与默认模板")
+            }
+        }
+        .sheet(isPresented: $isPresentingCustomTemplates) {
+            CustomTemplatesSheet(
+                onApplyToCurrentPage: { customTemplate in
+                    applyCustomTemplateToCurrentPage(customTemplate)
+                },
+                onInsertNewPageWithTemplate: { customTemplate in
+                    insertNewPageWithCustomTemplate(customTemplate)
+                }
+            )
+        }
+        .sheet(isPresented: $isEditingCurrentPageTags) {
+            if let page = activePage {
+                TagEditorSheet(
+                    title: page.displayTitle,
+                    initialTags: page.tags,
+                    suggestedPool: notebook.tags
+                ) { updatedTags in
+                    page.tags = updatedTags
+                    page.updatedAt = Date()
+                    notebook.updatedAt = Date()
+                    try? modelContext.save()
+                    router.showToast("已更新当前页标签")
+                }
             }
         }
         .sheet(
@@ -362,7 +562,7 @@ public struct NotebookWorkspaceView: View {
     // MARK: - Wiring & Initialization
 
     private func ensureNotebookHasAtLeastOnePage() {
-        if notebook.pages.isEmpty {
+        if notebook.sortedPages.isEmpty {
             let now = Date()
             let page = NotePage(
                 pageIndex: 0,
@@ -410,6 +610,94 @@ public struct NotebookWorkspaceView: View {
         canvasViewModel.onRequestEditRichText = { element in
             canvasViewModel.editingRichTextID = element.id
         }
+        canvasViewModel.onToastMessage = { message in
+            router.showToast(message)
+        }
+    }
+
+    // MARK: - Live In-App Synchronized Recording (#9)
+
+    private func startLiveSynchronizedRecording() {
+        guard let page = activePage else { return }
+        Task {
+            let started = await recorderService.startRecording(
+                in: notebook.id,
+                pageID: page.id,
+                pageNumber: page.pageIndex + 1
+            )
+            if started {
+                router.showToast("已开始同步录音：翻页将自动记录时间戳")
+            } else if let err = recorderService.lastErrorMessage {
+                importErrorMessage = err
+            }
+        }
+    }
+
+    private func stopLiveSynchronizedRecording() {
+        guard let completed = recorderService.stopRecording() else { return }
+
+        // If user stayed on the origin page, embed straight into live canvasViewModel;
+        // otherwise save directly onto the origin page's overlay JSON and switch to it cleanly.
+        if activePage?.id == completed.originPageID {
+            let center = visibleInsertionCenter()
+            canvasViewModel.addAudioElement(
+                mediaFileName: completed.fileName,
+                title: completed.title,
+                durationSeconds: completed.durationSeconds,
+                center: center,
+                markers: completed.markers
+            )
+        } else {
+            let storage = NoteStorageManager.shared
+            var originOverlay = storage.loadOverlayState(
+                for: completed.originPageID,
+                in: completed.originNotebookID
+            )
+            let element = AudioElement(
+                mediaFileName: completed.fileName,
+                title: completed.title,
+                durationSeconds: completed.durationSeconds,
+                transform: ElementTransform(center: CGPoint(x: 410, y: 180), size: CGSize(width: 290, height: 76)),
+                accentColorHex: "#DC2626",
+                markers: completed.markers,
+                zIndex: originOverlay.nextZIndex()
+            )
+            originOverlay.audioElements.append(element)
+            try? storage.saveOverlayState(originOverlay, for: completed.originPageID, in: completed.originNotebookID)
+            router.activePageID = completed.originPageID
+        }
+
+        router.showToast("已嵌入同步录音（含 \(completed.markers.count) 个页码节点）")
+    }
+
+    private func insertStickerImageOntoCanvas(_ image: UIImage, name: String) {
+        guard let page = activePage else { return }
+        do {
+            let fileName = try NoteStorageManager.shared.saveImage(
+                image,
+                compressionQuality: 1.0,
+                preserveAlpha: true,
+                for: page.id,
+                in: notebook.id
+            )
+            let center = visibleInsertionCenter()
+            var element = canvasViewModel.addImageElement(
+                mediaFileName: fileName,
+                naturalSize: image.size,
+                center: center
+            )
+            element.showsShadow = false
+            element.cornerRadius = 0
+            canvasViewModel.commitOverlayMutation(recordUndo: false) { state in
+                if let idx = state.imageElements.firstIndex(where: { $0.id == element.id }) {
+                    state.imageElements[idx] = element
+                }
+            }
+            HapticFeedbackEngine.shared.toolSelected()
+            router.showToast("已插入图元「\(name)」")
+        } catch {
+            importErrorMessage = "图元插入失败：\(error.localizedDescription)"
+        }
     }
 
     // MARK: - Finger Page-Flip & Auto-Add-Page (Hand-Pencil Coordination)
@@ -422,6 +710,7 @@ public struct NotebookWorkspaceView: View {
         }
 
         canvasViewModel.flushPendingSavesImmediately()
+        canvasViewModel.pendingPageFlipDirection = .next
 
         if idx + 1 < pages.count {
             let nextPage = pages[idx + 1]
@@ -431,32 +720,7 @@ public struct NotebookWorkspaceView: View {
             HapticFeedbackEngine.shared.toolSelected()
             router.showToast("第 \(nextPage.pageIndex + 1) / \(pages.count) 页")
         } else {
-            // Swiping left on the last page automatically appends a fresh page (GoodNotes behavior)
-            let now = Date()
-            let newPage = NotePage(
-                pageIndex: pages.count,
-                title: "",
-                isBookmarked: false,
-                paperTemplate: notebook.defaultPaperTemplate,
-                paperColor: notebook.defaultPaperColor,
-                size: notebook.defaultPageSize.size,
-                notebook: notebook,
-                createdAt: now,
-                updatedAt: now
-            )
-            modelContext.insert(newPage)
-            var updatedOrder = pages
-            updatedOrder.append(newPage)
-            notebook.reindexPages(using: updatedOrder)
-            notebook.lastOpenedPageIndex = newPage.pageIndex
-            notebook.updatedAt = now
-            try? modelContext.save()
-
-            PageThumbnailGenerator.generateAndSaveThumbnail(for: newPage)
-            router.activePageID = newPage.id
-            canvasViewModel.thumbnailRefreshToken = UUID()
-            HapticFeedbackEngine.shared.tapePathCompleted(at: .zero)
-            router.showToast("已自动新建第 \(newPage.pageIndex + 1) 页")
+            appendNewPageAtEnd()
         }
     }
 
@@ -469,12 +733,93 @@ public struct NotebookWorkspaceView: View {
         }
 
         canvasViewModel.flushPendingSavesImmediately()
+        canvasViewModel.pendingPageFlipDirection = .previous
         let prevPage = pages[idx - 1]
         router.activePageID = prevPage.id
         notebook.lastOpenedPageIndex = prevPage.pageIndex
         try? modelContext.save()
         HapticFeedbackEngine.shared.toolSelected()
         router.showToast("第 \(prevPage.pageIndex + 1) / \(pages.count) 页")
+    }
+
+    private func appendNewPageAtEnd() {
+        let pages = orderedPages
+        let now = Date()
+        let newPage = NotePage(
+            pageIndex: pages.count,
+            title: "",
+            isBookmarked: false,
+            paperTemplate: notebook.defaultPaperTemplate,
+            paperColor: notebook.defaultPaperColor,
+            size: notebook.defaultPageSize.size,
+            notebook: notebook,
+            createdAt: now,
+            updatedAt: now
+        )
+        modelContext.insert(newPage)
+        var updatedOrder = pages
+        updatedOrder.append(newPage)
+        notebook.reindexPages(using: updatedOrder)
+        notebook.lastOpenedPageIndex = newPage.pageIndex
+        notebook.updatedAt = now
+        try? modelContext.save()
+
+        PageThumbnailGenerator.generateAndSaveThumbnail(for: newPage)
+        router.activePageID = newPage.id
+        canvasViewModel.thumbnailRefreshToken = UUID()
+        HapticFeedbackEngine.shared.tapePathCompleted(at: .zero)
+        router.showToast("已自动新建第 \(newPage.pageIndex + 1) 页")
+    }
+
+    private func applyCustomTemplateToCurrentPage(_ template: CustomPaperTemplate) {
+        guard let page = activePage else { return }
+        page.customTemplateID = template.id
+        page.pdfBackgroundFileName = nil
+        page.pdfBackgroundPageIndex = nil
+        page.pageSize = template.pageSize
+        page.updatedAt = Date()
+        notebook.updatedAt = Date()
+        NoteStorageManager.shared.invalidateThumbnailCache(
+            for: page.id,
+            in: notebook.id,
+            fileName: page.thumbnailFileName
+        )
+        try? modelContext.save()
+        PageThumbnailGenerator.generateAndSaveThumbnail(for: page)
+        canvasViewModel.thumbnailRefreshToken = UUID()
+        router.showToast("已将「\(template.name)」应用为当前页模板")
+    }
+
+    private func insertNewPageWithCustomTemplate(_ template: CustomPaperTemplate) {
+        let now = Date()
+        var ordered = orderedPages
+        let anchorIdx = activePage.flatMap { cur in ordered.firstIndex(where: { $0.id == cur.id }) } ?? max(0, ordered.count - 1)
+        let insertionIndex = ordered.isEmpty ? 0 : min(ordered.count, anchorIdx + 1)
+
+        let newPage = NotePage(
+            pageIndex: insertionIndex,
+            title: template.name,
+            isBookmarked: false,
+            paperTemplate: .blank,
+            paperColor: .white,
+            size: template.pageSize,
+            notebook: notebook,
+            createdAt: now,
+            updatedAt: now
+        )
+        newPage.customTemplateID = template.id
+        modelContext.insert(newPage)
+        ordered.insert(newPage, at: insertionIndex)
+        notebook.reindexPages(using: ordered)
+        notebook.lastOpenedPageIndex = newPage.pageIndex
+        notebook.updatedAt = now
+        try? modelContext.save()
+
+        PageThumbnailGenerator.generateAndSaveThumbnail(for: newPage)
+        canvasViewModel.pendingPageFlipDirection = .next
+        router.activePageID = newPage.id
+        canvasViewModel.thumbnailRefreshToken = UUID()
+        router.showToast("已用自定义模板「\(template.name)」新建第 \(newPage.pageIndex + 1) 页")
     }
 
     // MARK: - Media Insertion Handlers

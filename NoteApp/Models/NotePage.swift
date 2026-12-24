@@ -28,6 +28,14 @@ public final class NotePage {
     public var pdfBackgroundFileName: String?
     /// 0-based page index inside `pdfBackgroundFileName`.
     public var pdfBackgroundPageIndex: Int?
+    /// Optional ID referencing a reusable imported custom template in `CustomTemplateManager`.
+    public var customTemplateID: String? = nil
+    /// Soft-delete timestamp for 30-day Trash Bin recovery (`nil` = active page).
+    public var deletedAt: Date? = nil
+    /// Comma-separated tags (e.g. `高数,错题,期末`).
+    public var tagsCSV: String = ""
+    /// Offline Vision OCR recognized handwriting text index for instant search.
+    public var recognizedTextIndex: String = ""
 
     public var notebook: Notebook?
 
@@ -83,6 +91,26 @@ public final class NotePage {
         set {
             widthPoints = Double(max(200, newValue.width))
             heightPoints = Double(max(200, newValue.height))
+        }
+    }
+
+    public var isTrashed: Bool {
+        deletedAt != nil
+    }
+
+    public var tags: [String] {
+        get {
+            tagsCSV
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        set {
+            var seen = Set<String>()
+            let cleaned = newValue
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: "") }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            tagsCSV = cleaned.joined(separator: ",")
         }
     }
 

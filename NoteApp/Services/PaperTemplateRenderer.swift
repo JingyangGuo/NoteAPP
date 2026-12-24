@@ -8,14 +8,15 @@ public enum PaperTemplateRenderer {
 
     // MARK: - CoreGraphics Vector Drawing
 
-    /// Draws the complete page background (either PDF background or vector paper template) into `context`.
+    /// Draws the complete page background (PDF background, imported custom template, or vector paper template).
     public static func drawPageBackground(
         in context: CGContext,
         rect: CGRect,
         template: PaperTemplate,
         paperColor: PaperColor,
         pdfDocument: PDFDocument? = nil,
-        pdfPageIndex: Int? = nil
+        pdfPageIndex: Int? = nil,
+        customTemplateID: String? = nil
     ) {
         if let pdfDocument,
            let pdfPageIndex,
@@ -23,6 +24,12 @@ public enum PaperTemplateRenderer {
            pdfPageIndex < pdfDocument.pageCount,
            let pdfPage = pdfDocument.page(at: pdfPageIndex) {
             drawPDFPage(pdfPage, in: context, rect: rect)
+            return
+        }
+
+        if let customTemplateID,
+           !customTemplateID.isEmpty,
+           CustomTemplateManager.drawCustomTemplateByID(customTemplateID, in: context, rect: rect) {
             return
         }
 
@@ -468,6 +475,12 @@ public final class PaperBackgroundView: UIView {
         didSet { setNeedsDisplay() }
     }
 
+    public var customTemplateID: String? {
+        didSet {
+            if oldValue != customTemplateID { setNeedsDisplay() }
+        }
+    }
+
     public override init(frame: CGRect) {
         super.init(frame: frame)
         commonInit()
@@ -503,7 +516,8 @@ public final class PaperBackgroundView: UIView {
             template: paperTemplate,
             paperColor: paperColor,
             pdfDocument: pdfDocument,
-            pdfPageIndex: pdfPageIndex
+            pdfPageIndex: pdfPageIndex,
+            customTemplateID: customTemplateID
         )
     }
 }

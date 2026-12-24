@@ -15,6 +15,7 @@ public protocol InteractiveOverlayViewDelegate: AnyObject {
     func overlayView(_ overlayView: InteractiveOverlayView, didRequestBringForward id: UUID)
     func overlayView(_ overlayView: InteractiveOverlayView, didRequestSendBackward id: UUID)
     func overlayView(_ overlayView: InteractiveOverlayView, didRequestToggleLock id: UUID)
+    func overlayView(_ overlayView: InteractiveOverlayView, didRequestCopyElement id: UUID)
     func overlayView(_ overlayView: InteractiveOverlayView, didRequestCreateRichTextAt point: CGPoint)
     func overlayView(_ overlayView: InteractiveOverlayView, didRequestEditRichText element: RichTextElement)
     func overlayView(_ overlayView: InteractiveOverlayView, didRequestEditImage element: ImageElement)
@@ -314,7 +315,7 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
     private func updateModeInteractivity() {
         let shouldHandleTouches: Bool
         switch interactionMode {
-        case .handwriting, .studyTape:
+        case .handwriting, .ocrPen, .studyTape, .laserPointer:
             shouldHandleTouches = false
         case .objectSelect, .richText, .review:
             shouldHandleTouches = true
@@ -428,6 +429,8 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
             delegate?.overlayView(self, didRequestSendToBack: id)
         case .toggleLock:
             delegate?.overlayView(self, didRequestToggleLock: id)
+        case .copyElement:
+            delegate?.overlayView(self, didRequestCopyElement: id)
         case .toggleTapeReveal:
             delegate?.overlayView(self, didToggleTape: id, at: selectionChromeView.center)
         case .editContent:
@@ -528,7 +531,7 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
                 delegate?.overlayView(self, didSelectElementID: nil)
             }
 
-        case .handwriting, .studyTape:
+        case .handwriting, .ocrPen, .studyTape, .laserPointer:
             break
         }
     }
@@ -1242,6 +1245,7 @@ private final class OverlaySelectionActionBar: UIView {
         case bringForward
         case sendBackward
         case sendToBack
+        case copyElement
         case toggleLock
         case delete
     }
@@ -1310,6 +1314,7 @@ private final class OverlaySelectionActionBar: UIView {
         addIconButton(symbol: "chevron.up", tint: .label, action: .bringForward)
         addIconButton(symbol: "chevron.down", tint: .label, action: .sendBackward)
         addIconButton(symbol: "square.3.layers.3d.bottom.filled", tint: .label, action: .sendToBack)
+        addIconButton(symbol: "doc.on.doc", tint: .systemBlue, action: .copyElement)
         addIconButton(
             symbol: isLocked ? "lock.fill" : "lock.open",
             tint: isLocked ? .systemOrange : .secondaryLabel,

@@ -25,6 +25,8 @@ public final class Notebook {
     public var defaultPageSizeRaw: String
 
     public var lastOpenedPageIndex: Int
+    public var deletedAt: Date? = nil
+    public var tagsCSV: String = ""
 
     /// Optional owning folder (`nil` means the notebook resides in the library root).
     public var folder: NoteFolder?
@@ -95,17 +97,45 @@ public final class Notebook {
         set { defaultPageSizeRaw = newValue.rawValue }
     }
 
-    public var sortedPages: [NotePage] {
-        pages.sorted { lhs, rhs in
-            if lhs.pageIndex != rhs.pageIndex {
-                return lhs.pageIndex < rhs.pageIndex
-            }
-            return lhs.createdAt < rhs.createdAt
+    public var isTrashed: Bool {
+        deletedAt != nil
+    }
+
+    public var tags: [String] {
+        get {
+            tagsCSV
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        set {
+            var seen = Set<String>()
+            let cleaned = newValue
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: "") }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            tagsCSV = cleaned.joined(separator: ",")
         }
     }
 
+    public var sortedPages: [NotePage] {
+        pages
+            .filter { $0.deletedAt == nil }
+            .sorted { lhs, rhs in
+                if lhs.pageIndex != rhs.pageIndex {
+                    return lhs.pageIndex < rhs.pageIndex
+                }
+                return lhs.createdAt < rhs.createdAt
+            }
+    }
+
+    public var trashedPages: [NotePage] {
+        pages
+            .filter { $0.deletedAt != nil }
+            .sorted { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
+    }
+
     public var pageCount: Int {
-        pages.count
+        pages.filter { $0.deletedAt == nil }.count
     }
 
     /// Re-normalizes all `pageIndex` values to contiguous `0..<count` indices.

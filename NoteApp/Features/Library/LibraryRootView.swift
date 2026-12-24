@@ -8,6 +8,8 @@ public enum LibrarySection: Hashable, Sendable {
     case allDocuments
     case favorites
     case recents
+    case trash
+    case tag(String)
     case folder(UUID)
 }
 
@@ -31,6 +33,9 @@ private enum LibrarySheet: Identifiable {
     case createNotebook(folder: NoteFolder?)
     case editNotebook(Notebook)
     case moveNotebook(Notebook)
+    case editTags(Notebook)
+    case customTemplates
+    case cloudBackup
     case createFolder(parent: NoteFolder?)
     case editFolder(NoteFolder)
 
@@ -39,6 +44,9 @@ private enum LibrarySheet: Identifiable {
         case .createNotebook(let folder): return "createNotebook-\(folder?.id.uuidString ?? "root")"
         case .editNotebook(let nb): return "editNotebook-\(nb.id.uuidString)"
         case .moveNotebook(let nb): return "moveNotebook-\(nb.id.uuidString)"
+        case .editTags(let nb): return "editTags-\(nb.id.uuidString)"
+        case .customTemplates: return "customTemplates"
+        case .cloudBackup: return "cloudBackup"
         case .createFolder(let parent): return "createFolder-\(parent?.id.uuidString ?? "root")"
         case .editFolder(let folder): return "editFolder-\(folder.id.uuidString)"
         }
@@ -73,8 +81,39 @@ public struct LibraryRootView: View {
 
     // MARK: - Derived Collections
 
+    private var activeFolders: [NoteFolder] {
+        allFolders.filter { $0.deletedAt == nil }
+    }
+
+    private var activeNotebooks: [Notebook] {
+        allNotebooks.filter { $0.deletedAt == nil }
+    }
+
+    private var trashBadgeCount: Int {
+        let fCount = allFolders.filter { $0.deletedAt != nil && ($0.parentFolder == nil || $0.parentFolder?.deletedAt == nil) }.count
+        let nCount = allNotebooks.filter { $0.deletedAt != nil && ($0.folder == nil || $0.folder?.deletedAt == nil) }.count
+        let pCount = activeNotebooks.reduce(0) { $0 + $1.trashedPages.count }
+        return fCount + nCount + pCount
+    }
+
+    private var allUniqueTags: [String] {
+        var counts: [String: Int] = [:]
+        for nb in activeNotebooks {
+            for tag in nb.tags { counts[tag, default: 0] += 1 }
+            for page in nb.sortedPages {
+                for tag in page.tags { counts[tag, default: 0] += 1 }
+            }
+        }
+        return counts.keys.sorted { lhs, rhs in
+            let lc = counts[lhs, default: 0]
+            let rc = counts[rhs, default: 0]
+            if lc != rc { return lc > rc }
+            return lhs.localizedStandardCompare(rhs) == .orderedAscending
+        }
+    }
+
     private var rootFolders: [NoteFolder] {
-        allFolders
+        activeFolders
             .filter { $0.parentFolder == nil }
             .sorted { lhs, rhs in
                 if lhs.sortOrder != rhs.sortOrder { return lhs.sortOrder < rhs.sortOrder }
@@ -84,7 +123,7 @@ public struct LibraryRootView: View {
 
     private var currentFolder: NoteFolder? {
         guard case .folder(let folderID) = selectedSection else { return nil }
-        return allFolders.first { $0.id == folderID }
+        return activeFolders.first { $0.id == folderID }
     }
 
     private var visibleFolders: [NoteFolder] {
@@ -93,14 +132,14 @@ public struct LibraryRootView: View {
         case .allDocuments:
             base = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? rootFolders
-                : allFolders
+                : activeFolders
         case .folder(let id):
-            if let folder = allFolders.first(where: { $0.id == id }) {
+            if let folder = activeFolders.first(where: { $0.id == id }) {
                 base = folder.sortedSubfolders
             } else {
                 base = []
             }
-        case .favorites, .recents:
+        case .favorites, .recents, .trash, .tag:
             base = []
         }
 
@@ -116,15 +155,21 @@ public struct LibraryRootView: View {
         switch selectedSection {
         case .allDocuments:
             base = query.isEmpty
-                ? allNotebooks.filter { $0.folder == nil }
-                : allNotebooks
+                ? activeNotebooks.filter { $0.folder == nil }
+                : activeNotebooks
         case .favorites:
-            base = allNotebooks.filter(\.isFavorite)
+            base = activeNotebooks.filter(\.isFavorite)
         case .recents:
-            base = allNotebooks.sorted { $0.lastOpenedAt > $1.lastOpenedAt }
+            base = activeNotebooks.sorted { $0.lastOpenedAt > $1.lastOpenedAt }
+        case .trash:
+            base = []
+        case .tag(let selectedTag):
+            base = activeNotebooks.filter { nb in
+                nb.tags.contains(selectedTag) || nb.sortedPages.contains(where: { $0.tags.contains(selectedTag) })
+            }
         case .folder(let id):
-            if let folder = allFolders.first(where: { $0.id == id }) {
-                base = folder.notebooks
+            if let folder = activeFolders.first(where: { $0.id == id }) {
+                base = folder.sortedNotebooks
             } else {
                 base = []
             }
@@ -134,7 +179,12 @@ public struct LibraryRootView: View {
             ? base
             : base.filter { nb in
                 nb.title.localizedCaseInsensitiveContains(query)
-                    || nb.pages.contains(where: { $0.title.localizedCaseInsensitiveContains(query) })
+                    || nb.tags.contains(where: { $0.localizedCaseInsensitiveContains(query) })
+                    || nb.sortedPages.contains(where: {
+                        $0.title.localizedCaseInsensitiveContains(query)
+                            || $0.tags.contains(where: { $0.localizedCaseInsensitiveContains(query) })
+                            || $0.recognizedTextIndex.localizedCaseInsensitiveContains(query)
+                    })
             }
 
         if selectedSection == .recents {
@@ -158,6 +208,8 @@ public struct LibraryRootView: View {
         case .allDocuments: return "全部文档"
         case .favorites: return "星标收藏"
         case .recents: return "最近打开"
+        case .trash: return "最近删除"
+        case .tag(let tagName): return "#\(tagName)"
         case .folder: return currentFolder?.name ?? "文件夹"
         }
     }
@@ -202,7 +254,21 @@ public struct LibraryRootView: View {
                     refreshStorageSize()
                 }
             case .moveNotebook(let notebook):
-                MoveNotebookFolderSheet(notebook: notebook, allFolders: allFolders)
+                MoveNotebookFolderSheet(notebook: notebook, allFolders: activeFolders)
+            case .editTags(let notebook):
+                TagEditorSheet(
+                    title: notebook.title,
+                    initialTags: notebook.tags,
+                    suggestedPool: allUniqueTags
+                ) { updatedTags in
+                    notebook.tags = updatedTags
+                    notebook.updatedAt = Date()
+                    try? modelContext.save()
+                }
+            case .customTemplates:
+                CustomTemplatesSheet()
+            case .cloudBackup:
+                BackupSettingsSheet()
             case .createFolder(let parent):
                 FolderEditorSheet(parentFolder: parent)
             case .editFolder(let folder):
@@ -210,7 +276,7 @@ public struct LibraryRootView: View {
             }
         }
         .alert(
-            "删除笔记本？",
+            "移入回收站？",
             isPresented: Binding(
                 get: { notebookPendingDelete != nil },
                 set: { if !$0 { notebookPendingDelete = nil } }
@@ -218,15 +284,15 @@ public struct LibraryRootView: View {
             presenting: notebookPendingDelete
         ) { notebook in
             Button("取消", role: .cancel) { notebookPendingDelete = nil }
-            Button("永久删除", role: .destructive) {
+            Button("移入回收站", role: .destructive) {
                 deleteNotebook(notebook)
                 notebookPendingDelete = nil
             }
         } message: { notebook in
-            Text("将永久删除《\(notebook.title)》及其全部 \(notebook.pageCount) 页手写笔迹、学习胶带和媒体文件，操作不可撤销。")
+            Text("《\(notebook.title)》将移至「最近删除」保留 30 天，期间可随时一键恢复。")
         }
         .alert(
-            "删除文件夹？",
+            "移入回收站？",
             isPresented: Binding(
                 get: { folderPendingDelete != nil },
                 set: { if !$0 { folderPendingDelete = nil } }
@@ -234,12 +300,12 @@ public struct LibraryRootView: View {
             presenting: folderPendingDelete
         ) { folder in
             Button("取消", role: .cancel) { folderPendingDelete = nil }
-            Button("全部删除", role: .destructive) {
+            Button("移入回收站", role: .destructive) {
                 deleteFolder(folder)
                 folderPendingDelete = nil
             }
         } message: { folder in
-            Text("将删除文件夹「\(folder.name)」以及其中包含的全部子文件夹与 \(folder.totalNotebookCount) 本笔记本，操作不可撤销。")
+            Text("文件夹「\(folder.name)」及其中 \(folder.totalNotebookCount) 本笔记本将移至「最近删除」保留 30 天。")
         }
         .onAppear {
             NoteDataContainer.seedInitialNotebookIfNeeded(in: modelContext)
@@ -256,23 +322,46 @@ public struct LibraryRootView: View {
                     title: "全部文档",
                     symbol: "books.vertical.fill",
                     tint: .accentColor,
-                    badge: allNotebooks.count,
+                    badge: activeNotebooks.count,
                     section: .allDocuments
                 )
                 sidebarSmartRow(
                     title: "星标收藏",
                     symbol: "star.fill",
                     tint: .orange,
-                    badge: allNotebooks.filter(\.isFavorite).count,
+                    badge: activeNotebooks.filter(\.isFavorite).count,
                     section: .favorites
                 )
                 sidebarSmartRow(
                     title: "最近打开",
                     symbol: "clock.fill",
                     tint: .teal,
-                    badge: min(allNotebooks.count, 12),
+                    badge: min(activeNotebooks.count, 12),
                     section: .recents
                 )
+                sidebarSmartRow(
+                    title: "最近删除",
+                    symbol: "trash.fill",
+                    tint: .red,
+                    badge: trashBadgeCount,
+                    section: .trash
+                )
+            }
+
+            if !allUniqueTags.isEmpty {
+                Section("标签筛选") {
+                    ForEach(allUniqueTags, id: \.self) { tagName in
+                        sidebarSmartRow(
+                            title: "#\(tagName)",
+                            symbol: "tag.fill",
+                            tint: .indigo,
+                            badge: activeNotebooks.filter { nb in
+                                nb.tags.contains(tagName) || nb.sortedPages.contains(where: { $0.tags.contains(tagName) })
+                            }.count,
+                            section: .tag(tagName)
+                        )
+                    }
+                }
             }
 
             Section {
@@ -314,7 +403,19 @@ public struct LibraryRootView: View {
                 }
             }
 
-            Section("本地存储") {
+            Section("模板与备份") {
+                Button {
+                    activeSheet = .customTemplates
+                } label: {
+                    Label("自定义纸张模板库", systemImage: "doc.text.image")
+                }
+
+                Button {
+                    activeSheet = .cloudBackup
+                } label: {
+                    Label("iCloud Drive 备份与恢复", systemImage: "icloud.and.arrow.up")
+                }
+
                 HStack(spacing: 10) {
                     Image(systemName: "internaldrive.fill")
                         .foregroundStyle(.secondary)
@@ -388,24 +489,30 @@ public struct LibraryRootView: View {
 
     private var detailShelfContent: some View {
         VStack(spacing: 0) {
-            if let folder = currentFolder {
-                breadcrumbBar(for: folder)
-                Divider()
-            }
-
-            if visibleFolders.isEmpty && visibleNotebooks.isEmpty {
-                emptyShelfPlaceholder
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 26) {
-                        if !visibleFolders.isEmpty {
-                            foldersSectionView
-                        }
-                        notebooksSectionView
-                    }
-                    .padding(24)
+            if selectedSection == .trash {
+                TrashBinView {
+                    refreshStorageSize()
                 }
-                .background(Color(uiColor: .systemGroupedBackground))
+            } else {
+                if let folder = currentFolder {
+                    breadcrumbBar(for: folder)
+                    Divider()
+                }
+
+                if visibleFolders.isEmpty && visibleNotebooks.isEmpty {
+                    emptyShelfPlaceholder
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 26) {
+                            if !visibleFolders.isEmpty {
+                                foldersSectionView
+                            }
+                            notebooksSectionView
+                        }
+                        .padding(24)
+                    }
+                    .background(Color(uiColor: .systemGroupedBackground))
+                }
             }
         }
     }
@@ -816,6 +923,12 @@ public struct LibraryRootView: View {
         }
 
         Button {
+            activeSheet = .editTags(notebook)
+        } label: {
+            Label("管理标签 (#Tag)", systemImage: "tag")
+        }
+
+        Button {
             activeSheet = .moveNotebook(notebook)
         } label: {
             Label("移动到文件夹…", systemImage: "folder")
@@ -945,23 +1058,17 @@ public struct LibraryRootView: View {
     }
 
     private func deleteNotebook(_ notebook: Notebook) {
-        let notebookID = notebook.id
-        NoteStorageManager.shared.deleteNotebookStorage(notebookID: notebookID)
-        modelContext.delete(notebook)
-        try? modelContext.save()
+        TrashBinManager.moveNotebookToTrash(notebook, in: modelContext)
         refreshStorageSize()
     }
 
     private func deleteFolder(_ folder: NoteFolder) {
-        let affectedNotebookIDs = folder.collectAllDescendantNotebookIDs()
         if case .folder(let currentID) = selectedSection,
            folder.containsDescendant(folderID: currentID) {
             selectedSection = folder.parentFolder.map { .folder($0.id) } ?? .allDocuments
         }
 
-        NoteStorageManager.shared.deleteFolderStorage(notebookIDs: affectedNotebookIDs)
-        modelContext.delete(folder)
-        try? modelContext.save()
+        TrashBinManager.moveFolderToTrash(folder, in: modelContext)
         refreshStorageSize()
     }
 

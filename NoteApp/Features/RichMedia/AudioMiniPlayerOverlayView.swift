@@ -4,12 +4,17 @@ import SwiftUI
 /// whenever an embedded audio attachment is active, supporting scrubbing, ±10s skip, and variable speed.
 public struct AudioMiniPlayerOverlayView: View {
     public let playerManager: AudioPlayerManager
+    public var onJumpToMarkerPage: ((AudioTimestampMarker) -> Void)?
 
     @State private var isScrubbing: Bool = false
     @State private var scrubProgress: Double = 0
 
-    public init(playerManager: AudioPlayerManager) {
+    public init(
+        playerManager: AudioPlayerManager,
+        onJumpToMarkerPage: ((AudioTimestampMarker) -> Void)? = nil
+    ) {
         self.playerManager = playerManager
+        self.onJumpToMarkerPage = onJumpToMarkerPage
     }
 
     private var displayedProgress: Double {
@@ -17,7 +22,42 @@ public struct AudioMiniPlayerOverlayView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 14) {
+        VStack(spacing: 8) {
+            if !playerManager.activeMarkers.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Label("录音节点", systemImage: "bookmark.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        ForEach(playerManager.activeMarkers) { marker in
+                            Button {
+                                playerManager.seek(toTime: marker.timestampSeconds)
+                                onJumpToMarkerPage?(marker)
+                                HapticFeedbackEngine.shared.toolSelected()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(AudioPlayerManager.formatTime(marker.timestampSeconds))
+                                        .font(.caption2.monospacedDigit().weight(.bold))
+                                        .foregroundStyle(Color.accentColor)
+                                    Text(marker.label)
+                                        .font(.caption2.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(.ultraThickMaterial, in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.3), lineWidth: 0.8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                }
+                .frame(maxWidth: 620)
+            }
+
+            HStack(spacing: 14) {
             // Play / Pause circle button
             Button {
                 if playerManager.isPlaying {
@@ -126,6 +166,7 @@ public struct AudioMiniPlayerOverlayView: View {
                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.16), radius: 14, x: 0, y: 6)
+        }
     }
 
     private func formatRate(_ rate: Float) -> String {

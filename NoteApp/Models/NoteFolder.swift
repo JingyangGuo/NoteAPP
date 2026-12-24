@@ -11,6 +11,7 @@ public final class NoteFolder {
     public var sortOrder: Int
     public var createdAt: Date
     public var updatedAt: Date
+    public var deletedAt: Date? = nil
 
     /// Optional parent folder (`nil` represents a top-level folder in the library root).
     public var parentFolder: NoteFolder?
@@ -45,19 +46,27 @@ public final class NoteFolder {
 
     // MARK: - Computed Helpers
 
+    public var isTrashed: Bool {
+        deletedAt != nil
+    }
+
     public var sortedSubfolders: [NoteFolder] {
-        subfolders.sorted { lhs, rhs in
-            if lhs.sortOrder != rhs.sortOrder {
-                return lhs.sortOrder < rhs.sortOrder
+        subfolders
+            .filter { $0.deletedAt == nil }
+            .sorted { lhs, rhs in
+                if lhs.sortOrder != rhs.sortOrder {
+                    return lhs.sortOrder < rhs.sortOrder
+                }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
             }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        }
     }
 
     public var sortedNotebooks: [Notebook] {
-        notebooks.sorted { lhs, rhs in
-            lhs.updatedAt > rhs.updatedAt
-        }
+        notebooks
+            .filter { $0.deletedAt == nil }
+            .sorted { lhs, rhs in
+                lhs.updatedAt > rhs.updatedAt
+            }
     }
 
     /// Breadcrumb chain from root-most ancestor down to this folder.
@@ -75,28 +84,39 @@ public final class NoteFolder {
         return path.reversed()
     }
 
-    /// Total count of notebooks in this folder and all descendant subfolders.
+    /// Total count of active (non-trashed) notebooks in this folder and all descendant subfolders.
     public var totalNotebookCount: Int {
-        collectAllDescendantNotebookIDs().count
+        collectActiveDescendantNotebookIDs().count
     }
 
-    /// Collects all notebook UUIDs inside this folder subtree (used to purge local files before cascade delete).
-    public func collectAllDescendantNotebookIDs() -> [UUID] {
+    public func collectActiveDescendantNotebookIDs() -> [UUID] {
         var visitedFolders: Set<UUID> = []
         var notebookIDs: [UUID] = []
-        collectNotebooksRecursively(visited: &visitedFolders, into: &notebookIDs)
+        collectNotebooksRecursively(includeTrashed: false, visited: &visitedFolders, into: &notebookIDs)
         return notebookIDs
     }
 
-    private func collectNotebooksRecursively(visited: inout Set<UUID>, into result: inout [UUID]) {
+    /// Collects all notebook UUIDs inside this folder subtree (used to purge local files before permanent delete).
+    public func collectAllDescendantNotebookIDs() -> [UUID] {
+        var visitedFolders: Set<UUID> = []
+        var notebookIDs: [UUID] = []
+        collectNotebooksRecursively(includeTrashed: true, visited: &visitedFolders, into: &notebookIDs)
+        return notebookIDs
+    }
+
+    private func collectNotebooksRecursively(
+        includeTrashed: Bool,
+        visited: inout Set<UUID>,
+        into result: inout [UUID]
+    ) {
         guard !visited.contains(id) else { return }
         visited.insert(id)
 
-        for notebook in notebooks {
+        for notebook in notebooks where includeTrashed || notebook.deletedAt == nil {
             result.append(notebook.id)
         }
-        for child in subfolders {
-            child.collectNotebooksRecursively(visited: &visited, into: &result)
+        for child in subfolders where includeTrashed || child.deletedAt == nil {
+            child.collectNotebooksRecursively(includeTrashed: includeTrashed, visited: &visited, into: &result)
         }
     }
 

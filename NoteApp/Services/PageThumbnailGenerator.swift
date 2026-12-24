@@ -15,6 +15,7 @@ public struct PageThumbnailSnapshot: Sendable {
     public let thumbnailFileName: String
     public let pdfBackgroundFileName: String?
     public let pdfBackgroundPageIndex: Int?
+    public let customTemplateID: String?
 
     @MainActor
     public init?(page: NotePage) {
@@ -29,6 +30,7 @@ public struct PageThumbnailSnapshot: Sendable {
         self.thumbnailFileName = page.thumbnailFileName
         self.pdfBackgroundFileName = page.pdfBackgroundFileName
         self.pdfBackgroundPageIndex = page.pdfBackgroundPageIndex
+        self.customTemplateID = page.customTemplateID
     }
 }
 
@@ -130,14 +132,15 @@ public enum PageThumbnailGenerator {
             let ctx = rendererCtx.cgContext
             let targetRect = CGRect(origin: .zero, size: targetSize)
 
-            // 1. Background layer (PDF or Vector Paper Template)
+            // 1. Background layer (PDF, Custom Imported Template, or Vector Paper Template)
             PaperTemplateRenderer.drawPageBackground(
                 in: ctx,
                 rect: targetRect,
                 template: snapshot.paperTemplate,
                 paperColor: snapshot.paperColor,
                 pdfDocument: pdfDoc,
-                pdfPageIndex: snapshot.pdfBackgroundPageIndex
+                pdfPageIndex: snapshot.pdfBackgroundPageIndex,
+                customTemplateID: snapshot.customTemplateID
             )
 
             // 2. PencilKit ink layer (matched to light/dark paper polarity so dark ink stays visible in Dark Mode)

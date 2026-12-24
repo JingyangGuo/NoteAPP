@@ -22,9 +22,12 @@ public final class HybridCanvasContainerView: UIView {
     private let outerScrollView = UIScrollView()
     private let pageContentView = UIView()
     private let paperBackgroundView = PaperBackgroundView()
+    private let searchHighlightLayer = CAShapeLayer()
     private let pkCanvasView = PKCanvasView()
     public let interactiveOverlayView = InteractiveOverlayView()
     private let tapeDrawingOverlay = StudyTapeDrawingOverlayView()
+    private let laserPointerOverlay = LaserPointerOverlayView()
+    private let scribbleToTextOverlay = ScribbleToTextOverlayView()
 
     // Floating Apple Pencil Pro hardware chrome (lives in viewport coordinates above scrollView)
     private let radialPaletteView = RadialToolPaletteView()
@@ -33,6 +36,14 @@ public final class HybridCanvasContainerView: UIView {
     // Finger-only page-flip gestures (never triggered by Apple Pencil)
     private lazy var fingerSwipeLeft = UISwipeGestureRecognizer(target: self, action: #selector(handleFingerSwipeLeft))
     private lazy var fingerSwipeRight = UISwipeGestureRecognizer(target: self, action: #selector(handleFingerSwipeRight))
+
+    // Draw & Hold stillness detector (concurrent non-cancelling gesture on PKCanvasView)
+    private lazy var shapeHoldTracker = UIPanGestureRecognizer(target: self, action: #selector(handleShapeHoldTracking(_:)))
+    private var shapeHoldTimer: Timer?
+    private var shapeHoldStartLocation: CGPoint = .zero
+    private var shapeHoldAnchorLocation: CGPoint = .zero
+    private var shapeHoldMaxDistance: CGFloat = 0
+    private var isArmedForShapeSnap: Bool = false
 
     // Native Apple PencilKit Tool Picker
     private let toolPicker = PKToolPicker()
@@ -43,6 +54,8 @@ public final class HybridCanvasContainerView: UIView {
     private var loadedPageSize: CGSize = PageSizePreset.a4Portrait.size
     private var loadedPDFSignature: String?
     private var lastAppliedToolToken: UUID?
+    private var lastAppliedFavoriteToken: UUID?
+    private var lastAppliedInkCommandToken: UUID?
     private var lastAppliedFitToken: UUID?
     private var lastAppliedInkUndoToken: UUID?
     private var lastAppliedInkRedoToken: UUID?
@@ -71,11 +84,12 @@ public final class HybridCanvasContainerView: UIView {
     private func setupHierarchy() {
         backgroundColor = UIColor.systemGroupedBackground
 
-        // 1. Outer UIScrollView handles ALL pinch zooming (0.45x - 5.0x) and two-finger panning
+        // 1. Outer UIScrollView handles ALL pinch zooming (0.40x - 5.0x) and two-finger panning
         outerScrollView.delegate = self
-        outerScrollView.minimumZoomScale = 0.45
+        outerScrollView.minimumZoomScale = 0.40
         outerScrollView.maximumZoomScale = 5.0
         outerScrollView.bouncesZoom = true
+        outerScrollView.isMultipleTouchEnabled = true
         outerScrollView.showsHorizontalScrollIndicator = true
         outerScrollView.showsVerticalScrollIndicator = true
         outerScrollView.alwaysBounceVertical = true
@@ -101,11 +115,21 @@ public final class HybridCanvasContainerView: UIView {
         paperBackgroundView.layer.masksToBounds = true
         pageContentView.addSubview(paperBackgroundView)
 
-        // 2b. Bottom native Apple Notes handwriting layer (PKCanvasView with internal scroll/zoom disabled)
+        // 2a-bis. Live PDF / RichText keyword search highlight layer (#11)
+        searchHighlightLayer.fillColor = UIColor.systemYellow.withAlphaComponent(0.42).cgColor
+        searchHighlightLayer.strokeColor = UIColor.systemOrange.withAlphaComponent(0.85).cgColor
+        searchHighlightLayer.lineWidth = 1.6
+        pageContentView.layer.addSublayer(searchHighlightLayer)
+
+        // 2b. Bottom native Apple Notes handwriting layer (PKCanvasView)
+        // CRITICAL: Disable PKCanvasView's internal pinch & pan gesture recognizers so two-finger
+        // pinch zoom and panning pass directly to `outerScrollView` with zero gesture stealing!
         pkCanvasView.isScrollEnabled = false
         pkCanvasView.minimumZoomScale = 1.0
         pkCanvasView.maximumZoomScale = 1.0
         pkCanvasView.bouncesZoom = false
+        pkCanvasView.pinchGestureRecognizer?.isEnabled = false
+        pkCanvasView.panGestureRecognizer.isEnabled = false
         pkCanvasView.backgroundColor = .clear
         pkCanvasView.isOpaque = false
         pkCanvasView.delegate = self
@@ -134,6 +158,42 @@ public final class HybridCanvasContainerView: UIView {
         }
         pageContentView.addSubview(tapeDrawingOverlay)
 
+        // 2e. Ephemeral Laser Pointer overlay (#2)
+        laserPointerOverlay.isUserInteractionEnabled = false
+        pageContentView.addSubview(laserPointerOverlay)
+
+        // 2f. Scribble-to-Text Smart Handwriting OCR Pen overlay (#15B)
+        scribbleToTextOverlay.isUserInteractionEnabled = false
+        scribbleToTextOverlay.onStatusChanged = { [weak self] status in
+            self?.viewModel?.ocrPenStatusMessage = status
+        }
+        scribbleToTextOverlay.onRecognizedText = { [weak self] text, bbox in
+            guard let self, let vm = self.viewModel else { return }
+            let center = CGPoint(x: bbox.midX, y: bbox.midY)
+            var created = vm.createRichTextElement(at: center, initialText: text)
+            let desiredW = max(180, min(520, bbox.width + 64))
+            let desiredH = max(68, min(360, bbox.height + 44))
+            created.transform.size = CodableSize(width: Double(desiredW), height: Double(desiredH))
+            vm.commitOverlayMutation(recordUndo: false) { state in
+                if let idx = state.textElements.firstIndex(where: { $0.id == created.id }) {
+                    state.textElements[idx] = created
+                }
+            }
+            // Keep editing closed so the user can keep writing more words continuously like Apple Notes!
+            vm.editingRichTextID = nil
+            vm.selectedElementID = created.id
+            vm.onToastMessage?("识字笔已转换：「\(text.prefix(18))」")
+        }
+        pageContentView.addSubview(scribbleToTextOverlay)
+
+        // Draw & Hold non-interfering stillness observer on PKCanvasView (#1)
+        shapeHoldTracker.cancelsTouchesInView = false
+        shapeHoldTracker.delaysTouchesBegan = false
+        shapeHoldTracker.delaysTouchesEnded = false
+        shapeHoldTracker.maximumNumberOfTouches = 1
+        shapeHoldTracker.delegate = self
+        pkCanvasView.addGestureRecognizer(shapeHoldTracker)
+
         // 3. Viewport-space Apple Pencil Pro Radial Squeeze Palette
         addSubview(radialPaletteView)
 
@@ -147,17 +207,16 @@ public final class HybridCanvasContainerView: UIView {
         // 4. Finger-only horizontal swipe gestures for hand-pencil coordination
         let fingerTouchType = NSNumber(value: UITouch.TouchType.direct.rawValue)
         fingerSwipeLeft.direction = .left
+        fingerSwipeLeft.numberOfTouchesRequired = 1
         fingerSwipeLeft.allowedTouchTypes = [fingerTouchType]
         fingerSwipeLeft.delegate = self
         addGestureRecognizer(fingerSwipeLeft)
 
         fingerSwipeRight.direction = .right
+        fingerSwipeRight.numberOfTouchesRequired = 1
         fingerSwipeRight.allowedTouchTypes = [fingerTouchType]
         fingerSwipeRight.delegate = self
         addGestureRecognizer(fingerSwipeRight)
-
-        outerScrollView.panGestureRecognizer.require(toFail: fingerSwipeLeft)
-        outerScrollView.panGestureRecognizer.require(toFail: fingerSwipeRight)
 
         // Attach PencilKit ToolPicker observers
         toolPicker.addObserver(pkCanvasView)
@@ -212,6 +271,9 @@ public final class HybridCanvasContainerView: UIView {
         // 1. Load new page if active page changed
         let pageChanged = (loadedPageID != page.id)
         if pageChanged {
+            let flipDirection = viewModel.pendingPageFlipDirection
+            viewModel.pendingPageFlipDirection = nil
+
             let drawing = viewModel.loadPage(page)
             loadedPageID = page.id
             loadedPageSize = page.pageSize
@@ -231,14 +293,19 @@ public final class HybridCanvasContainerView: UIView {
                 fitPageToViewportWidth(animated: false)
                 hasPerformedInitialFit = true
             }
+
+            if let flipDirection {
+                playPageFlipAnimation(direction: flipDirection)
+            }
         } else if loadedPageSize != page.pageSize {
             loadedPageSize = page.pageSize
             configurePageGeometry(size: page.pageSize)
         }
 
-        // 2. Sync Paper Template & PDF Background
+        // 2. Sync Paper Template, Custom Template & PDF Background
         paperBackgroundView.paperTemplate = page.paperTemplate
         paperBackgroundView.paperColor = page.paperColor
+        paperBackgroundView.customTemplateID = page.customTemplateID
 
         let pdfSignature = "\(page.notebook?.id.uuidString ?? "")-\(page.pdfBackgroundFileName ?? "")-\(page.pdfBackgroundPageIndex ?? -1)"
         if pdfSignature != loadedPDFSignature {
@@ -277,15 +344,21 @@ public final class HybridCanvasContainerView: UIView {
             progress: audioProgress
         )
 
-        // 4. Sync Study Tape live drawing brush settings
+        // 4. Sync Study Tape, Laser Pointer & OCR Pen settings
         tapeDrawingOverlay.drawMode = viewModel.tapeDrawMode
         tapeDrawingOverlay.tapeWidth = viewModel.tapeWidth
         tapeDrawingOverlay.tapeColorHex = viewModel.tapeColorHex
         tapeDrawingOverlay.tapePattern = viewModel.tapePattern
         tapeDrawingOverlay.allowsFingerDrawing = viewModel.allowsFingerDrawing
 
-        // 5. Sync Pending Explicit Tool / Undo / Fit Requests
+        laserPointerOverlay.laserStyle = viewModel.laserStyle
+        laserPointerOverlay.laserColorHex = viewModel.laserColorHex
+        scribbleToTextOverlay.allowsFingerDrawing = viewModel.allowsFingerDrawing
+
+        // 5. Sync Pending Explicit Tool / Favorite Pen / Ink Command / Undo / Fit Requests
         executeToolRequestIfNeeded(from: viewModel)
+        executeFavoritePenRequestIfNeeded(from: viewModel)
+        executeInkCommandIfNeeded(from: viewModel)
         executeUndoRedoRequestsIfNeeded(from: viewModel)
 
         if viewModel.fitToWidthRequestToken != lastAppliedFitToken {
@@ -293,8 +366,22 @@ public final class HybridCanvasContainerView: UIView {
             fitPageToViewportWidth(animated: true)
         }
 
-        // 6. Sync Interaction Modes, ScrollView Pinch Policy & PKToolPicker visibility
+        // 6. Sync Interaction Modes, ScrollView Pinch Policy, Search Highlights & PKToolPicker visibility
         syncModeAndToolPicker(from: viewModel)
+        syncSearchHighlightRects(from: viewModel, pageID: page.id)
+    }
+
+    private func syncSearchHighlightRects(from vm: CanvasViewModel, pageID: UUID) {
+        guard vm.searchHighlightPageID == pageID, !vm.activeSearchHighlightRects.isEmpty else {
+            searchHighlightLayer.path = nil
+            return
+        }
+        let combined = UIBezierPath()
+        for rect in vm.activeSearchHighlightRects {
+            combined.append(UIBezierPath(roundedRect: rect, cornerRadius: 4))
+        }
+        searchHighlightLayer.frame = pageContentView.bounds
+        searchHighlightLayer.path = combined.cgPath
     }
 
     /// Returns the page-space coordinates currently centered in the user's visible viewport.
@@ -318,6 +405,8 @@ public final class HybridCanvasContainerView: UIView {
         pkCanvasView.frame = rect
         interactiveOverlayView.frame = rect
         tapeDrawingOverlay.frame = rect
+        laserPointerOverlay.frame = rect
+        scribbleToTextOverlay.frame = rect
 
         outerScrollView.contentSize = size
         outerScrollView.zoomScale = max(outerScrollView.minimumZoomScale, min(outerScrollView.maximumZoomScale, currentZoom))
@@ -365,21 +454,32 @@ public final class HybridCanvasContainerView: UIView {
 
     private func syncModeAndToolPicker(from vm: CanvasViewModel) {
         let isHandwriting = (vm.interactionMode == .handwriting)
+        let isOCRPen = (vm.interactionMode == .ocrPen)
         let isTape = (vm.interactionMode == .studyTape)
+        let isLaser = (vm.interactionMode == .laserPointer)
         let isReview = (vm.interactionMode == .review)
         let isEditingText = (vm.editingRichTextID != nil)
 
         pkCanvasView.isUserInteractionEnabled = isHandwriting
         pkCanvasView.drawingPolicy = vm.allowsFingerDrawing ? .anyInput : .pencilOnly
         tapeDrawingOverlay.isUserInteractionEnabled = isTape
+        laserPointerOverlay.isUserInteractionEnabled = isLaser
+        scribbleToTextOverlay.isUserInteractionEnabled = isOCRPen
+        if !isOCRPen {
+            scribbleToTextOverlay.clearPendingStrokes()
+        }
 
-        // Route pan/pinch cleanly so finger scroll & two-finger object transform never fight
+        // Always keep PKCanvasView's internal pinch/pan disabled so outerScrollView owns 2-finger zoom
+        pkCanvasView.pinchGestureRecognizer?.isEnabled = false
+        pkCanvasView.panGestureRecognizer.isEnabled = false
+
+        // Route pan/pinch cleanly so finger scroll & two-finger zoom never fight
         let isManipulatingSelectedObject = (vm.interactionMode == .objectSelect && vm.selectedElementID != nil)
         outerScrollView.pinchGestureRecognizer?.isEnabled = !isManipulatingSelectedObject
 
         if isReview {
             outerScrollView.panGestureRecognizer.minimumNumberOfTouches = 1
-        } else if isHandwriting || isTape {
+        } else if isHandwriting || isTape || isOCRPen {
             outerScrollView.panGestureRecognizer.minimumNumberOfTouches = vm.allowsFingerDrawing ? 2 : 1
         } else {
             outerScrollView.panGestureRecognizer.minimumNumberOfTouches = 2
@@ -427,6 +527,197 @@ public final class HybridCanvasContainerView: UIView {
         }
     }
 
+    private func executeFavoritePenRequestIfNeeded(from vm: CanvasViewModel) {
+        guard let req = vm.pendingFavoritePreset, req.token != lastAppliedFavoriteToken else { return }
+        lastAppliedFavoriteToken = req.token
+        let tool = req.preset.makePKTool()
+        previousNonEraserTool = tool
+        pkCanvasView.tool = tool
+    }
+
+    private func playPageFlipAnimation(direction: PageFlipDirection) {
+        let travelDistance = max(140, min(bounds.width * 0.42, 340))
+        let startOffsetX: CGFloat = (direction == .next) ? travelDistance : -travelDistance
+        let baseTransform = pageContentView.transform
+
+        pageContentView.transform = baseTransform.translatedBy(x: startOffsetX / max(0.25, outerScrollView.zoomScale), y: 0)
+        pageContentView.alpha = 0.25
+
+        UIView.animate(
+            withDuration: 0.34,
+            delay: 0,
+            usingSpringWithDamping: 0.86,
+            initialSpringVelocity: 0.55,
+            options: [.curveEaseOut, .allowUserInteraction]
+        ) {
+            self.pageContentView.transform = baseTransform
+            self.pageContentView.alpha = 1.0
+        }
+    }
+
+    private func executeInkCommandIfNeeded(from vm: CanvasViewModel) {
+        guard let req = vm.pendingInkCommand, req.token != lastAppliedInkCommandToken else { return }
+        lastAppliedInkCommandToken = req.token
+
+        switch req.command {
+        case .copyLassoSelection:
+            // Trigger native PKCanvasView copy (captures active native PKLassoTool selection onto UIPasteboard)
+            pkCanvasView.copy(nil)
+            if let extracted = CanvasClipboardManager.shared.extractCopiedDrawing() {
+                CanvasClipboardManager.shared.copyDrawing(extracted)
+                vm.onToastMessage?("已复制选中笔迹（翻页后点粘贴即可跨页复制）")
+            } else if !pkCanvasView.drawing.strokes.isEmpty {
+                CanvasClipboardManager.shared.copyDrawing(pkCanvasView.drawing)
+                vm.onToastMessage?("已复制当前页全部笔迹（共 \(pkCanvasView.drawing.strokes.count) 笔）")
+            } else {
+                vm.onToastMessage?("请先用原生套索圈选笔迹后再复制")
+            }
+            HapticFeedbackEngine.shared.toolSelected()
+
+        case .cutLassoSelection:
+            pkCanvasView.cut(nil)
+            if let extracted = CanvasClipboardManager.shared.extractCopiedDrawing() {
+                CanvasClipboardManager.shared.copyDrawing(extracted)
+                vm.onToastMessage?("已剪切选中笔迹（翻页后点粘贴即可跨页移动）")
+            } else {
+                vm.onToastMessage?("已执行剪切")
+            }
+            HapticFeedbackEngine.shared.toolSelected()
+
+        case .pasteIntoPage:
+            let center = visiblePageCenterPoint()
+            if vm.pasteOverlayClipboardIfAvailable(at: center) {
+                HapticFeedbackEngine.shared.toolSelected()
+                return
+            }
+            if let copiedDrawing = CanvasClipboardManager.shared.extractCopiedDrawing(), !copiedDrawing.strokes.isEmpty {
+                let srcBounds = copiedDrawing.bounds
+                let offset = CGAffineTransform(
+                    translationX: center.x - srcBounds.midX,
+                    y: center.y - srcBounds.midY
+                )
+                let shifted = copiedDrawing.transformed(using: offset)
+                var merged = pkCanvasView.drawing
+                merged.strokes.append(contentsOf: shifted.strokes)
+                applyProgrammaticDrawingWithUndo(merged, vm: vm)
+                vm.onToastMessage?("已粘贴 \(shifted.strokes.count) 条笔迹到当前页")
+                HapticFeedbackEngine.shared.toolSelected()
+            } else {
+                pkCanvasView.paste(nil)
+                HapticFeedbackEngine.shared.toolSelected()
+            }
+
+        case .recolorStrokes(let colorHex):
+            guard !pkCanvasView.drawing.strokes.isEmpty else { return }
+            let targetColor = UIColor(hex: colorHex)
+            let updatedStrokes: [PKStroke] = pkCanvasView.drawing.strokes.map { stroke in
+                let newInk = PKInk(stroke.ink.inkType, color: targetColor)
+                return PKStroke(ink: newInk, path: stroke.path, transform: stroke.transform, mask: stroke.mask)
+            }
+            applyProgrammaticDrawingWithUndo(PKDrawing(strokes: updatedStrokes), vm: vm)
+            vm.onToastMessage?("已将当前页笔迹一键改色")
+            HapticFeedbackEngine.shared.toolSelected()
+
+        case .snapLastStrokeToShape:
+            snapLastStrokeIfRecognized(vm: vm, notifyOnMiss: true)
+        }
+    }
+
+    private func applyProgrammaticDrawingWithUndo(_ newDrawing: PKDrawing, vm: CanvasViewModel) {
+        let previousDrawing = pkCanvasView.drawing
+        pkCanvasView.undoManager?.registerUndo(withTarget: pkCanvasView) { [weak self] canvas in
+            guard let self else { return }
+            self.isProgrammaticallyUpdatingDrawing = true
+            canvas.drawing = previousDrawing
+            self.isProgrammaticallyUpdatingDrawing = false
+            vm.handleInkDrawingChanged(
+                previousDrawing,
+                canUndo: canvas.undoManager?.canUndo ?? false,
+                canRedo: canvas.undoManager?.canRedo ?? false,
+                recordUndoEntry: false
+            )
+        }
+        isProgrammaticallyUpdatingDrawing = true
+        pkCanvasView.drawing = newDrawing
+        isProgrammaticallyUpdatingDrawing = false
+        vm.handleInkDrawingChanged(
+            newDrawing,
+            canUndo: pkCanvasView.undoManager?.canUndo ?? false,
+            canRedo: pkCanvasView.undoManager?.canRedo ?? false,
+            recordUndoEntry: true
+        )
+    }
+
+    private func snapLastStrokeIfRecognized(vm: CanvasViewModel, notifyOnMiss: Bool) {
+        var strokes = pkCanvasView.drawing.strokes
+        guard let lastStroke = strokes.last else { return }
+        if let result = ShapeRecognitionEngine.recognizeAndSynthesizeStroke(from: lastStroke) {
+            strokes[strokes.count - 1] = result.stroke
+            applyProgrammaticDrawingWithUndo(PKDrawing(strokes: strokes), vm: vm)
+            HapticFeedbackEngine.shared.tapePathCompleted(at: visiblePageCenterPoint())
+            vm.onToastMessage?("一笔成型：已规整为\(result.kind.displayName)")
+        } else if notifyOnMiss {
+            vm.onToastMessage?("未识别到规则几何图形（支持直线/箭头/圆/椭圆/三角形/矩形）")
+        }
+    }
+
+    // MARK: - Draw & Hold Stillness Detector (#1)
+
+    @objc private func handleShapeHoldTracking(_ recognizer: UIPanGestureRecognizer) {
+        guard let vm = viewModel,
+              vm.isDrawAndHoldEnabled,
+              vm.interactionMode == .handwriting,
+              pkCanvasView.tool is PKInkingTool else {
+            cancelShapeHoldTimer()
+            return
+        }
+
+        let location = recognizer.location(in: pkCanvasView)
+
+        switch recognizer.state {
+        case .began:
+            isArmedForShapeSnap = false
+            shapeHoldStartLocation = location
+            shapeHoldAnchorLocation = location
+            shapeHoldMaxDistance = 0
+            restartShapeHoldTimer()
+
+        case .changed:
+            let distFromStart = hypot(location.x - shapeHoldStartLocation.x, location.y - shapeHoldStartLocation.y)
+            shapeHoldMaxDistance = max(shapeHoldMaxDistance, distFromStart)
+
+            let distFromAnchor = hypot(location.x - shapeHoldAnchorLocation.x, location.y - shapeHoldAnchorLocation.y)
+            if distFromAnchor > 10.0 {
+                shapeHoldAnchorLocation = location
+                isArmedForShapeSnap = false
+                restartShapeHoldTimer()
+            }
+
+        case .ended, .cancelled, .failed:
+            cancelShapeHoldTimer()
+
+        default:
+            break
+        }
+    }
+
+    private func restartShapeHoldTimer() {
+        shapeHoldTimer?.invalidate()
+        shapeHoldTimer = Timer.scheduledTimer(withTimeInterval: 0.42, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.shapeHoldMaxDistance >= 30 else { return }
+                self.isArmedForShapeSnap = true
+                let ptInSelf = self.pkCanvasView.convert(self.shapeHoldAnchorLocation, to: self)
+                HapticFeedbackEngine.shared.alignmentSnap(at: ptInSelf)
+            }
+        }
+    }
+
+    private func cancelShapeHoldTimer() {
+        shapeHoldTimer?.invalidate()
+        shapeHoldTimer = nil
+    }
+
     private func executeUndoRedoRequestsIfNeeded(from vm: CanvasViewModel) {
         if let undoToken = vm.pendingInkUndoToken, undoToken != lastAppliedInkUndoToken {
             lastAppliedInkUndoToken = undoToken
@@ -472,8 +763,8 @@ public final class HybridCanvasContainerView: UIView {
         switch vm.interactionMode {
         case .studyTape: return .studyTape
         case .objectSelect: return .objectSelect
-        case .richText: return .richText
-        case .review: return .objectSelect
+        case .richText, .ocrPen: return .richText
+        case .review, .laserPointer: return .objectSelect
         case .handwriting:
             if pkCanvasView.tool is PKEraserTool { return .eraser }
             if pkCanvasView.tool is PKLassoTool { return .lasso }
@@ -506,13 +797,34 @@ extension HybridCanvasContainerView: UIScrollViewDelegate {
 
 // MARK: - UIGestureRecognizerDelegate
 
-extension HybridCanvasContainerView: UIGestureRecognizerDelegate {}
+extension HybridCanvasContainerView: UIGestureRecognizerDelegate {
+    public func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        if gestureRecognizer === shapeHoldTracker {
+            return true
+        }
+        // Allow finger swipe recognizers to coexist with outerScrollView pan/pinch so 2-finger zoom is instant.
+        if gestureRecognizer === fingerSwipeLeft || gestureRecognizer === fingerSwipeRight {
+            return otherGestureRecognizer === outerScrollView.panGestureRecognizer
+        }
+        return false
+    }
+}
 
 // MARK: - PKCanvasViewDelegate & PKToolPickerObserver
 
 extension HybridCanvasContainerView: PKCanvasViewDelegate, PKToolPickerObserver {
     public func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         guard !isProgrammaticallyUpdatingDrawing, let vm = viewModel else { return }
+
+        if isArmedForShapeSnap && vm.isDrawAndHoldEnabled && pkCanvasView.tool is PKInkingTool {
+            isArmedForShapeSnap = false
+            snapLastStrokeIfRecognized(vm: vm, notifyOnMiss: false)
+            return
+        }
+
         vm.handleInkDrawingChanged(
             canvasView.drawing,
             canUndo: canvasView.undoManager?.canUndo ?? false,
@@ -683,6 +995,11 @@ extension HybridCanvasContainerView: InteractiveOverlayViewDelegate {
                 state.audioElements[idx].isLocked.toggle()
             }
         }
+        HapticFeedbackEngine.shared.toolSelected()
+    }
+
+    public func overlayView(_ overlayView: InteractiveOverlayView, didRequestCopyElement id: UUID) {
+        viewModel?.copyOverlayElementToClipboard(id: id)
         HapticFeedbackEngine.shared.toolSelected()
     }
 
