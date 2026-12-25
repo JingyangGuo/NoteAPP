@@ -933,21 +933,6 @@ public final class CanvasViewModel {
             page.notebook?.updatedAt = Date()
             self.lastSavedAt = Date()
             self.scheduleThumbnailRefresh()
-            self.scheduleBackgroundOCRIndex(for: page)
-        }
-    }
-
-    private func scheduleBackgroundOCRIndex(for page: NotePage) {
-        let drawingSnapshot = currentDrawing
-        ocrIndexTask?.cancel()
-        ocrIndexTask = Task {
-            try? await Task.sleep(for: .seconds(1.5))
-            guard !Task.isCancelled else { return }
-            let recognized = await HandwritingOCRService.recognizeText(from: drawingSnapshot)
-            guard !Task.isCancelled else { return }
-            if page.recognizedTextIndex != recognized {
-                page.recognizedTextIndex = recognized
-            }
         }
     }
 

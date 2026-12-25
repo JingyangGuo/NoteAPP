@@ -134,6 +134,7 @@ public enum PDFExportService {
         return outputURL
     }
 
+    @MainActor
     private static func renderOverlayElementsForPDF(
         _ overlayState: PageOverlayState,
         snapshot: PageThumbnailSnapshot,

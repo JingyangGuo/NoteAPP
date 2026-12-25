@@ -175,7 +175,7 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
         }
     }
 
-    public static func formatTime(_ seconds: TimeInterval) -> String {
+    public nonisolated static func formatTime(_ seconds: TimeInterval) -> String {
         let clamped = max(0, Int(seconds.rounded(.down)))
         let mins = clamped / 60
         let secs = clamped % 60
