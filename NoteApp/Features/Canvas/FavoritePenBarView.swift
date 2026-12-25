@@ -103,10 +103,14 @@ public struct FavoritePenBarView: View {
             }
         }
         .sheet(isPresented: $isCreatingNew) {
-            FavoritePenEditorSheet(existingPreset: nil) { created in
-                store.addPreset(created)
-                viewModel.applyFavoritePenPreset(created)
-            } onDelete: nil
+            FavoritePenEditorSheet(
+                existingPreset: nil,
+                onSave: { created in
+                    store.addPreset(created)
+                    viewModel.applyFavoritePenPreset(created)
+                },
+                onDelete: nil
+            )
         }
     }
 
