@@ -83,8 +83,11 @@ public final class HybridCanvasContainerView: UIView {
 
     private func setupHierarchy() {
         backgroundColor = UIColor.systemGroupedBackground
+        isMultipleTouchEnabled = true
 
         // 1. Outer UIScrollView handles ALL pinch zooming (0.40x - 5.0x) and two-finger panning
+        // CRITICAL: `canCancelContentTouches = true` is required so 2-finger pinch can take over cleanly
+        // when fingers land on PKCanvasView or overlay subviews!
         outerScrollView.delegate = self
         outerScrollView.minimumZoomScale = 0.40
         outerScrollView.maximumZoomScale = 5.0
@@ -95,13 +98,14 @@ public final class HybridCanvasContainerView: UIView {
         outerScrollView.alwaysBounceVertical = true
         outerScrollView.alwaysBounceHorizontal = true
         outerScrollView.delaysContentTouches = false
-        outerScrollView.canCancelContentTouches = false
+        outerScrollView.canCancelContentTouches = true
         outerScrollView.contentInsetAdjustmentBehavior = .never
         outerScrollView.backgroundColor = .clear
         addSubview(outerScrollView)
 
-        // 2. Page content container (zoomed as one atomic unit so all 4 layers stay pixel-locked)
+        // 2. Page content container (zoomed as one atomic unit so all layers stay pixel-locked)
         pageContentView.backgroundColor = .white
+        pageContentView.isMultipleTouchEnabled = true
         pageContentView.layer.cornerRadius = 6
         pageContentView.layer.masksToBounds = false
         pageContentView.layer.shadowColor = UIColor.black.cgColor
@@ -125,11 +129,11 @@ public final class HybridCanvasContainerView: UIView {
         // CRITICAL: Disable PKCanvasView's internal pinch & pan gesture recognizers so two-finger
         // pinch zoom and panning pass directly to `outerScrollView` with zero gesture stealing!
         pkCanvasView.isScrollEnabled = false
+        pkCanvasView.isMultipleTouchEnabled = true
         pkCanvasView.minimumZoomScale = 1.0
         pkCanvasView.maximumZoomScale = 1.0
         pkCanvasView.bouncesZoom = false
-        pkCanvasView.pinchGestureRecognizer?.isEnabled = false
-        pkCanvasView.panGestureRecognizer.isEnabled = false
+        disableInternalPKScrollAndPinchGestures()
         pkCanvasView.backgroundColor = .clear
         pkCanvasView.isOpaque = false
         pkCanvasView.delegate = self
@@ -186,11 +190,12 @@ public final class HybridCanvasContainerView: UIView {
         }
         pageContentView.addSubview(scribbleToTextOverlay)
 
-        // Draw & Hold non-interfering stillness observer on PKCanvasView (#1)
+        // Draw & Hold non-interfering stillness observer on PKCanvasView (#1) — Pencil ONLY so fingers never conflict
         shapeHoldTracker.cancelsTouchesInView = false
         shapeHoldTracker.delaysTouchesBegan = false
         shapeHoldTracker.delaysTouchesEnded = false
         shapeHoldTracker.maximumNumberOfTouches = 1
+        shapeHoldTracker.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         shapeHoldTracker.delegate = self
         pkCanvasView.addGestureRecognizer(shapeHoldTracker)
 
@@ -366,8 +371,10 @@ public final class HybridCanvasContainerView: UIView {
             fitPageToViewportWidth(animated: true)
         }
 
-        // 6. Sync Interaction Modes, ScrollView Pinch Policy, Search Highlights & PKToolPicker visibility
-        syncModeAndToolPicker(from: viewModel)
+        // Avoid touching scrollView / gesture properties while the user is actively pinching or panning!
+        if !outerScrollView.isZooming && !outerScrollView.isZoomBouncing {
+            syncModeAndToolPicker(from: viewModel)
+        }
         syncSearchHighlightRects(from: viewModel, pageID: page.id)
     }
 
@@ -442,7 +449,36 @@ public final class HybridCanvasContainerView: UIView {
 
         let insetX = max(36, (scrollSize.width - contentW) * 0.5)
         let insetY = max(48, (scrollSize.height - contentH) * 0.5)
-        outerScrollView.contentInset = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY + 80, right: insetX)
+        let targetInset = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY + 80, right: insetX)
+        let current = outerScrollView.contentInset
+        if abs(current.top - targetInset.top) > 0.5
+            || abs(current.left - targetInset.left) > 0.5
+            || abs(current.bottom - targetInset.bottom) > 0.5
+            || abs(current.right - targetInset.right) > 0.5 {
+            outerScrollView.contentInset = targetInset
+        }
+    }
+
+    private func disableInternalPKScrollAndPinchGestures() {
+        pkCanvasView.pinchGestureRecognizer?.isEnabled = false
+        pkCanvasView.panGestureRecognizer.isEnabled = false
+        disableRoguePinchRecognizers(in: pkCanvasView)
+    }
+
+    private func disableRoguePinchRecognizers(in view: UIView) {
+        if let recognizers = view.gestureRecognizers {
+            for gr in recognizers {
+                if gr === pkCanvasView.drawingGestureRecognizer || gr === shapeHoldTracker {
+                    continue
+                }
+                if gr is UIPinchGestureRecognizer {
+                    gr.isEnabled = false
+                }
+            }
+        }
+        for subview in view.subviews {
+            disableRoguePinchRecognizers(in: subview)
+        }
     }
 
     private func applyHighResolutionScale(for zoomScale: CGFloat) {
@@ -470,19 +506,25 @@ public final class HybridCanvasContainerView: UIView {
         }
 
         // Always keep PKCanvasView's internal pinch/pan disabled so outerScrollView owns 2-finger zoom
-        pkCanvasView.pinchGestureRecognizer?.isEnabled = false
-        pkCanvasView.panGestureRecognizer.isEnabled = false
+        disableInternalPKScrollAndPinchGestures()
 
-        // Route pan/pinch cleanly so finger scroll & two-finger zoom never fight
+        // Route pan/pinch cleanly (ONLY mutate gesture properties when changed, never aborting active zoom!)
         let isManipulatingSelectedObject = (vm.interactionMode == .objectSelect && vm.selectedElementID != nil)
-        outerScrollView.pinchGestureRecognizer?.isEnabled = !isManipulatingSelectedObject
+        let shouldEnableOuterPinch = !isManipulatingSelectedObject
+        if let outerPinch = outerScrollView.pinchGestureRecognizer, outerPinch.isEnabled != shouldEnableOuterPinch {
+            outerPinch.isEnabled = shouldEnableOuterPinch
+        }
 
+        let desiredMinTouches: Int
         if isReview {
-            outerScrollView.panGestureRecognizer.minimumNumberOfTouches = 1
+            desiredMinTouches = 1
         } else if isHandwriting || isTape || isOCRPen {
-            outerScrollView.panGestureRecognizer.minimumNumberOfTouches = vm.allowsFingerDrawing ? 2 : 1
+            desiredMinTouches = vm.allowsFingerDrawing ? 2 : 1
         } else {
-            outerScrollView.panGestureRecognizer.minimumNumberOfTouches = 2
+            desiredMinTouches = 2
+        }
+        if outerScrollView.panGestureRecognizer.minimumNumberOfTouches != desiredMinTouches {
+            outerScrollView.panGestureRecognizer.minimumNumberOfTouches = desiredMinTouches
         }
 
         // Show native Apple PKToolPicker exclusively in handwriting mode (and never over active keyboard/text editor)
@@ -785,7 +827,8 @@ extension HybridCanvasContainerView: UIScrollViewDelegate {
 
     public func scrollViewDidZoom(_ scrollView: UIScrollView) {
         centerPageContentIfNeeded()
-        viewModel?.currentZoomScale = scrollView.zoomScale
+        // CRITICAL: Do NOT mutate `@Observable viewModel.currentZoomScale` mid-pinch,
+        // otherwise SwiftUI triggers `updateUIView` on every pinch frame and can interrupt zoom!
     }
 
     public func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
@@ -808,6 +851,7 @@ extension HybridCanvasContainerView: UIGestureRecognizerDelegate {
         // Allow finger swipe recognizers to coexist with outerScrollView pan/pinch so 2-finger zoom is instant.
         if gestureRecognizer === fingerSwipeLeft || gestureRecognizer === fingerSwipeRight {
             return otherGestureRecognizer === outerScrollView.panGestureRecognizer
+                || otherGestureRecognizer === outerScrollView.pinchGestureRecognizer
         }
         return false
     }

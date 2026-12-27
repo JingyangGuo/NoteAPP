@@ -103,6 +103,7 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
         isOpaque = false
         backgroundColor = .clear
         clipsToBounds = false
+        isMultipleTouchEnabled = true
 
         // Magnetic center snap guide layer
         snapGuideLayer.strokeColor = UIColor.systemBlue.withAlphaComponent(0.7).cgColor

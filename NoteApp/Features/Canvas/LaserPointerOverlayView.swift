@@ -58,7 +58,7 @@ public final class LaserPointerOverlayView: UIView {
         super.init(frame: frame)
         isOpaque = false
         backgroundColor = .clear
-        isMultipleTouchEnabled = false
+        isMultipleTouchEnabled = true
     }
 
     public required init?(coder: NSCoder) {
