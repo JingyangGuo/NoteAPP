@@ -998,6 +998,8 @@ public struct LibraryRootView: View {
             coverBadgeSymbol: source.coverBadgeSymbol,
             customCoverShowTitleOverlay: source.customCoverShowTitleOverlay,
             customCoverDimOpacity: source.customCoverDimOpacity,
+            coverTitleOffsetX: source.coverTitleOffsetX,
+            coverTitleOffsetY: source.coverTitleOffsetY,
             defaultPaperTemplate: source.defaultPaperTemplate,
             defaultPaperColor: source.defaultPaperColor,
             defaultPageSize: source.defaultPageSize,

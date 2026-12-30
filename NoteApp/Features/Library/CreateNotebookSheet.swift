@@ -24,6 +24,8 @@ public struct CreateNotebookSheet: View {
     @State private var didModifyCustomCoverImage: Bool = false
     @State private var customCoverShowTitleOverlay: Bool
     @State private var customCoverDimOpacity: Double
+    @State private var coverTitleOffsetX: Double
+    @State private var coverTitleOffsetY: Double
     @State private var selectedCoverPhotoItem: PhotosPickerItem?
 
     @State private var paperTemplate: PaperTemplate
@@ -65,6 +67,8 @@ public struct CreateNotebookSheet: View {
         let initialAccent = editingNotebook?.coverAccentColorHex ?? CoverColorPreset.allPresets[0].accentHex
         let initialShowOverlay = editingNotebook?.customCoverShowTitleOverlay ?? true
         let initialDimOpacity = editingNotebook?.customCoverDimOpacity ?? 0.18
+        let initialTitleOffsetX = editingNotebook?.coverTitleOffsetX ?? 0.0
+        let initialTitleOffsetY = editingNotebook?.coverTitleOffsetY ?? 0.0
         let initialTemplate = editingNotebook?.defaultPaperTemplate ?? .ruled
         let initialPaperColor = editingNotebook?.defaultPaperColor ?? .warmCream
         let initialSize = editingNotebook?.defaultPageSize ?? .a4Portrait
@@ -88,6 +92,8 @@ public struct CreateNotebookSheet: View {
         _customCoverImage = State(initialValue: loadedImage)
         _customCoverShowTitleOverlay = State(initialValue: initialShowOverlay)
         _customCoverDimOpacity = State(initialValue: initialDimOpacity)
+        _coverTitleOffsetX = State(initialValue: initialTitleOffsetX)
+        _coverTitleOffsetY = State(initialValue: initialTitleOffsetY)
         _paperTemplate = State(initialValue: initialTemplate)
         _paperColor = State(initialValue: initialPaperColor)
         _pageSize = State(initialValue: initialSize)
@@ -162,15 +168,39 @@ public struct CreateNotebookSheet: View {
                         customCoverImage: customCoverImage,
                         showTitleOverlayOnCustomImage: customCoverShowTitleOverlay,
                         customCoverDimOpacity: customCoverDimOpacity,
+                        titleOffsetX: coverTitleOffsetX,
+                        titleOffsetY: coverTitleOffsetY,
+                        isTitleDraggable: true,
+                        onTitleOffsetChanged: { newX, newY in
+                            coverTitleOffsetX = newX
+                            coverTitleOffsetY = newY
+                        },
                         paperTemplate: paperTemplate,
                         pageCount: editingNotebook?.pageCount ?? 1,
                         isFavorite: editingNotebook?.isFavorite ?? false,
                         showsBadges: true
                     )
-                    .frame(width: 170)
+                    .frame(width: 196)
                     .animation(.spring(response: 0.32, dampingFraction: 0.8), value: coverStyle)
                     .animation(.easeInOut(duration: 0.2), value: coverColorHex)
                     .animation(.easeInOut(duration: 0.2), value: customCoverImage != nil)
+
+                    HStack(spacing: 8) {
+                        Label("可直接拖动书名调整位置", systemImage: "hand.draw")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        if abs(coverTitleOffsetX) > 0.005 || abs(coverTitleOffsetY) > 0.005 {
+                            Button("居中") {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                    coverTitleOffsetX = 0
+                                    coverTitleOffsetY = 0
+                                }
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
                 }
 
                 Divider()
@@ -513,6 +543,8 @@ public struct CreateNotebookSheet: View {
             notebook.coverAccentColorHex = coverAccentColorHex
             notebook.customCoverShowTitleOverlay = customCoverShowTitleOverlay
             notebook.customCoverDimOpacity = customCoverDimOpacity
+            notebook.coverTitleOffsetX = coverTitleOffsetX
+            notebook.coverTitleOffsetY = coverTitleOffsetY
             notebook.defaultPaperTemplate = paperTemplate
             notebook.defaultPaperColor = paperColor
             notebook.defaultPageSize = pageSize
@@ -559,6 +591,8 @@ public struct CreateNotebookSheet: View {
             coverBadgeSymbol: coverBadgeSymbol,
             customCoverShowTitleOverlay: customCoverShowTitleOverlay,
             customCoverDimOpacity: customCoverDimOpacity,
+            coverTitleOffsetX: coverTitleOffsetX,
+            coverTitleOffsetY: coverTitleOffsetY,
             defaultPaperTemplate: paperTemplate,
             defaultPaperColor: paperColor,
             defaultPageSize: pageSize,

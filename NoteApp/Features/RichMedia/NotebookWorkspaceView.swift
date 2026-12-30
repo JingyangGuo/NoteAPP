@@ -146,6 +146,11 @@ public struct NotebookWorkspaceView: View {
                             get: { activePage?.id },
                             set: { newID in
                                 guard newID != router.activePageID else { return }
+                                if let newID,
+                                   let curIdx = activePage.flatMap({ cur in orderedPages.firstIndex(where: { $0.id == cur.id }) }),
+                                   let targetIdx = orderedPages.firstIndex(where: { $0.id == newID }) {
+                                    canvasViewModel.pendingPageFlipDirection = (targetIdx >= curIdx) ? .next : .previous
+                                }
                                 canvasViewModel.flushPendingSavesImmediately()
                                 router.activePageID = newID
                             }
@@ -321,6 +326,7 @@ public struct NotebookWorkspaceView: View {
                                     canvasViewModel.editingRichTextID = nil
                                     canvasViewModel.selectedElementID = updatedElement.id
                                     HapticFeedbackEngine.shared.toolSelected()
+                                    router.showToast("已保存：可拖动移动、拉动 8 个边框手柄调范围或顶部旋转，双击可继续编辑")
                                 },
                                 onDelete: {
                                     canvasViewModel.deleteElement(editingText.id)

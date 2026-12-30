@@ -64,6 +64,7 @@ public final class HybridCanvasContainerView: UIView {
     private var hasPerformedInitialFit: Bool = false
     private var lastFitZoomScale: CGFloat = 1.0
     private var lastBoundsSize: CGSize = .zero
+    private weak var activeFlipOverlayView: UIView?
 
     // MARK: - Init
 
@@ -279,6 +280,12 @@ public final class HybridCanvasContainerView: UIView {
             let flipDirection = viewModel.pendingPageFlipDirection
             viewModel.pendingPageFlipDirection = nil
 
+            // Capture crisp outgoing snapshot BEFORE swapping content for true dual-page 3D flip animation
+            var outgoingSnapshot: UIView?
+            if flipDirection != nil, loadedPageID != nil, bounds.width > 100, bounds.height > 100 {
+                outgoingSnapshot = outerScrollView.snapshotView(afterScreenUpdates: false)
+            }
+
             let drawing = viewModel.loadPage(page)
             loadedPageID = page.id
             loadedPageSize = page.pageSize
@@ -300,7 +307,7 @@ public final class HybridCanvasContainerView: UIView {
             }
 
             if let flipDirection {
-                playPageFlipAnimation(direction: flipDirection)
+                play3DPageFlipAnimation(direction: flipDirection, outgoingSnapshot: outgoingSnapshot)
             }
         } else if loadedPageSize != page.pageSize {
             loadedPageSize = page.pageSize
@@ -509,7 +516,7 @@ public final class HybridCanvasContainerView: UIView {
         disableInternalPKScrollAndPinchGestures()
 
         // Route pan/pinch cleanly (ONLY mutate gesture properties when changed, never aborting active zoom!)
-        let isManipulatingSelectedObject = (vm.interactionMode == .objectSelect && vm.selectedElementID != nil)
+        let isManipulatingSelectedObject = ((vm.interactionMode == .objectSelect || vm.interactionMode == .richText) && vm.selectedElementID != nil)
         let shouldEnableOuterPinch = !isManipulatingSelectedObject
         if let outerPinch = outerScrollView.pinchGestureRecognizer, outerPinch.isEnabled != shouldEnableOuterPinch {
             outerPinch.isEnabled = shouldEnableOuterPinch
@@ -577,23 +584,138 @@ public final class HybridCanvasContainerView: UIView {
         pkCanvasView.tool = tool
     }
 
-    private func playPageFlipAnimation(direction: PageFlipDirection) {
-        let travelDistance = max(140, min(bounds.width * 0.42, 340))
-        let startOffsetX: CGFloat = (direction == .next) ? travelDistance : -travelDistance
-        let baseTransform = pageContentView.transform
+    private func play3DPageFlipAnimation(direction: PageFlipDirection, outgoingSnapshot: UIView?) {
+        // Cancel any previous in-flight page turn cleanly
+        activeFlipOverlayView?.removeFromSuperview()
+        activeFlipOverlayView = nil
+        outerScrollView.layer.removeAllAnimations()
+        outerScrollView.layer.transform = CATransform3DIdentity
+        outerScrollView.alpha = 1.0
 
-        pageContentView.transform = baseTransform.translatedBy(x: startOffsetX / max(0.25, outerScrollView.zoomScale), y: 0)
-        pageContentView.alpha = 0.25
+        let viewportW = max(320, bounds.width)
+        var perspective = CATransform3DIdentity
+        perspective.m34 = -1.0 / 1200.0
 
-        UIView.animate(
-            withDuration: 0.34,
-            delay: 0,
-            usingSpringWithDamping: 0.86,
-            initialSpringVelocity: 0.55,
-            options: [.curveEaseOut, .allowUserInteraction]
-        ) {
-            self.pageContentView.transform = baseTransform
-            self.pageContentView.alpha = 1.0
+        if let snapshot = outgoingSnapshot {
+            snapshot.frame = outerScrollView.frame
+            snapshot.isUserInteractionEnabled = false
+            snapshot.layer.shadowColor = UIColor.black.cgColor
+            snapshot.layer.shadowOpacity = 0.28
+            snapshot.layer.shadowRadius = 22
+            snapshot.layer.shadowOffset = CGSize(width: 8, height: 6)
+
+            // Subtle turning-edge gradient shadow across the turning sheet
+            let edgeShadow = CAGradientLayer()
+            edgeShadow.frame = CGRect(x: snapshot.bounds.width - 36, y: 0, width: 36, height: snapshot.bounds.height)
+            edgeShadow.colors = [UIColor.clear.cgColor, UIColor.black.withAlphaComponent(0.16).cgColor]
+            edgeShadow.startPoint = CGPoint(x: 0, y: 0.5)
+            edgeShadow.endPoint = CGPoint(x: 1, y: 0.5)
+            snapshot.layer.addSublayer(edgeShadow)
+
+            activeFlipOverlayView = snapshot
+
+            switch direction {
+            case .next:
+                // Outgoing page sits ON TOP and peels/glides off to the left with 3D perspective;
+                // incoming page rises smoothly from underneath the stack.
+                insertSubview(snapshot, aboveSubview: outerScrollView)
+
+                let dimCurtain = UIView(frame: outerScrollView.bounds)
+                dimCurtain.backgroundColor = UIColor.black.withAlphaComponent(0.16)
+                dimCurtain.isUserInteractionEnabled = false
+                outerScrollView.addSubview(dimCurtain)
+
+                var incomingStart = perspective
+                incomingStart = CATransform3DTranslate(incomingStart, 42, 0, -40)
+                incomingStart = CATransform3DScale(incomingStart, 0.955, 0.955, 1.0)
+                outerScrollView.layer.transform = incomingStart
+                outerScrollView.alpha = 0.82
+
+                var outgoingEnd = perspective
+                outgoingEnd = CATransform3DTranslate(outgoingEnd, -viewportW * 0.96, 0, 30)
+                outgoingEnd = CATransform3DRotate(outgoingEnd, -0.40, 0, 1, 0)
+                outgoingEnd = CATransform3DScale(outgoingEnd, 0.94, 0.96, 1.0)
+
+                UIView.animate(
+                    withDuration: 0.44,
+                    delay: 0,
+                    usingSpringWithDamping: 0.88,
+                    initialSpringVelocity: 0.45,
+                    options: [.curveEaseInOut, .allowUserInteraction]
+                ) {
+                    snapshot.layer.transform = outgoingEnd
+                    snapshot.alpha = 0.15
+                    self.outerScrollView.layer.transform = CATransform3DIdentity
+                    self.outerScrollView.alpha = 1.0
+                    dimCurtain.alpha = 0
+                } completion: { _ in
+                    snapshot.removeFromSuperview()
+                    dimCurtain.removeFromSuperview()
+                    self.outerScrollView.layer.transform = CATransform3DIdentity
+                    self.outerScrollView.alpha = 1.0
+                    if self.activeFlipOverlayView === snapshot {
+                        self.activeFlipOverlayView = nil
+                    }
+                }
+
+            case .previous:
+                // Outgoing page recedes underneath while incoming previous page sweeps smoothly back
+                // from the left with 3D book-page lift and shadow!
+                insertSubview(snapshot, belowSubview: outerScrollView)
+
+                var incomingStart = perspective
+                incomingStart = CATransform3DTranslate(incomingStart, -viewportW * 0.92, 0, 40)
+                incomingStart = CATransform3DRotate(incomingStart, -0.36, 0, 1, 0)
+                incomingStart = CATransform3DScale(incomingStart, 0.95, 0.97, 1.0)
+                outerScrollView.layer.transform = incomingStart
+                outerScrollView.layer.shadowColor = UIColor.black.cgColor
+                outerScrollView.layer.shadowOpacity = 0.26
+                outerScrollView.layer.shadowRadius = 20
+                outerScrollView.layer.shadowOffset = CGSize(width: 10, height: 4)
+
+                var outgoingEnd = perspective
+                outgoingEnd = CATransform3DTranslate(outgoingEnd, 36, 0, -40)
+                outgoingEnd = CATransform3DScale(outgoingEnd, 0.955, 0.955, 1.0)
+
+                UIView.animate(
+                    withDuration: 0.44,
+                    delay: 0,
+                    usingSpringWithDamping: 0.86,
+                    initialSpringVelocity: 0.50,
+                    options: [.curveEaseOut, .allowUserInteraction]
+                ) {
+                    self.outerScrollView.layer.transform = CATransform3DIdentity
+                    self.outerScrollView.layer.shadowOpacity = 0
+                    snapshot.layer.transform = outgoingEnd
+                    snapshot.alpha = 0.35
+                } completion: { _ in
+                    snapshot.removeFromSuperview()
+                    self.outerScrollView.layer.transform = CATransform3DIdentity
+                    self.outerScrollView.layer.shadowOpacity = 0
+                    if self.activeFlipOverlayView === snapshot {
+                        self.activeFlipOverlayView = nil
+                    }
+                }
+            }
+        } else {
+            // Fallback smooth 3D slide when no outgoing snapshot was available
+            let startX: CGFloat = (direction == .next) ? viewportW * 0.35 : -viewportW * 0.35
+            var startT = perspective
+            startT = CATransform3DTranslate(startT, startX, 0, 0)
+            startT = CATransform3DRotate(startT, (direction == .next) ? 0.16 : -0.16, 0, 1, 0)
+            outerScrollView.layer.transform = startT
+            outerScrollView.alpha = 0.4
+
+            UIView.animate(
+                withDuration: 0.38,
+                delay: 0,
+                usingSpringWithDamping: 0.86,
+                initialSpringVelocity: 0.5,
+                options: [.curveEaseOut, .allowUserInteraction]
+            ) {
+                self.outerScrollView.layer.transform = CATransform3DIdentity
+                self.outerScrollView.alpha = 1.0
+            }
         }
     }
 
@@ -787,9 +909,9 @@ public final class HybridCanvasContainerView: UIView {
 
     private func canPerformFingerPageSwipe() -> Bool {
         guard let vm = viewModel else { return false }
-        // Never swipe pages while editing text, manipulating a selected object, or zoomed in closely
+        // Never swipe pages while editing text, manipulating a selected object/textbox, or zoomed in closely
         if vm.editingRichTextID != nil || radialPaletteView.isPresented { return false }
-        if vm.interactionMode == .objectSelect && vm.selectedElementID != nil { return false }
+        if (vm.interactionMode == .objectSelect || vm.interactionMode == .richText) && vm.selectedElementID != nil { return false }
         if outerScrollView.zoomScale > lastFitZoomScale * 1.15 { return false }
         return true
     }

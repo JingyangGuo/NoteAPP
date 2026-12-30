@@ -75,10 +75,15 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
     private lazy var rotationGesture = UIRotationGestureRecognizer(target: self, action: #selector(handleRotation(_:)))
 
     // Active drag/transform state
+    private enum ResizeEdge {
+        case left, right, top, bottom
+    }
+
     private enum ActiveDragKind {
         case none
         case moveElement(id: UUID, lastPoint: CGPoint)
         case resizeCorner(id: UUID, cornerIndex: Int, lastPoint: CGPoint)
+        case resizeEdge(id: UUID, edge: ResizeEdge, lastPoint: CGPoint)
         case rotateKnob(id: UUID, center: CGPoint, lastAngle: CGFloat)
     }
 
@@ -332,9 +337,9 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
             view.setPlayButtonEnabled(interactionMode == .review || interactionMode == .objectSelect)
         }
 
-        panGesture.isEnabled = (interactionMode == .objectSelect)
-        pinchGesture.isEnabled = (interactionMode == .objectSelect)
-        rotationGesture.isEnabled = (interactionMode == .objectSelect)
+        panGesture.isEnabled = (interactionMode == .objectSelect || interactionMode == .richText)
+        pinchGesture.isEnabled = (interactionMode == .objectSelect || interactionMode == .richText)
+        rotationGesture.isEnabled = (interactionMode == .objectSelect || interactionMode == .richText)
         doubleTapGesture.isEnabled = (interactionMode == .objectSelect || interactionMode == .richText)
 
         refreshSelectionChrome()
@@ -342,8 +347,12 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: - Selection Chrome & Floating Toolbar
 
+    private var canShowSelectionChromeInCurrentMode: Bool {
+        interactionMode == .objectSelect || interactionMode == .richText
+    }
+
     private func refreshSelectionChrome() {
-        guard interactionMode == .objectSelect,
+        guard canShowSelectionChromeInCurrentMode,
               let selectedID = selectedElementID,
               let kind = overlayState.kind(for: selectedID) else {
             selectionChromeView.isHidden = true
@@ -351,8 +360,16 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
             return
         }
 
+        // In Rich Text mode, only show manipulation chrome for Rich Text boxes
+        if interactionMode == .richText && kind != .richText {
+            selectionChromeView.isHidden = true
+            floatingToolbar.isHidden = true
+            return
+        }
+
         let isLocked: Bool
         let isTapeRevealed: Bool
+        let showsEdgeHandles: Bool
 
         switch kind {
         case .studyTape:
@@ -361,10 +378,12 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
                 center: CGPoint(x: tape.boundingRect.midX, y: tape.boundingRect.midY),
                 size: tape.boundingRect.size,
                 rotationRadians: 0,
-                isLocked: tape.isLocked
+                isLocked: tape.isLocked,
+                showsEdgeHandles: false
             )
             isLocked = tape.isLocked
             isTapeRevealed = tape.isRevealed
+            showsEdgeHandles = false
 
         case .richText:
             guard let item = overlayState.textElements.first(where: { $0.id == selectedID }) else { return }
@@ -373,10 +392,12 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
                 center: item.transform.center.cgPoint,
                 size: size,
                 rotationRadians: CGFloat(item.transform.rotationRadians),
-                isLocked: item.isLocked
+                isLocked: item.isLocked,
+                showsEdgeHandles: true
             )
             isLocked = item.isLocked
             isTapeRevealed = false
+            showsEdgeHandles = true
 
         case .image:
             guard let item = overlayState.imageElements.first(where: { $0.id == selectedID }) else { return }
@@ -385,10 +406,12 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
                 center: item.transform.center.cgPoint,
                 size: size,
                 rotationRadians: CGFloat(item.transform.rotationRadians),
-                isLocked: item.isLocked
+                isLocked: item.isLocked,
+                showsEdgeHandles: true
             )
             isLocked = item.isLocked
             isTapeRevealed = false
+            showsEdgeHandles = true
 
         case .audio:
             guard let item = overlayState.audioElements.first(where: { $0.id == selectedID }) else { return }
@@ -397,11 +420,14 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
                 center: item.transform.center.cgPoint,
                 size: size,
                 rotationRadians: CGFloat(item.transform.rotationRadians),
-                isLocked: item.isLocked
+                isLocked: item.isLocked,
+                showsEdgeHandles: false
             )
             isLocked = item.isLocked
             isTapeRevealed = false
+            showsEdgeHandles = false
         }
+        _ = showsEdgeHandles
 
         selectionChromeView.isHidden = false
         floatingToolbar.configure(for: kind, isLocked: isLocked, isTapeRevealed: isTapeRevealed)
@@ -518,8 +544,17 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
             if let hit = hitTestElement(at: point),
                hit.kind == .richText,
                let element = overlayState.textElements.first(where: { $0.id == hit.id }) {
-                delegate?.overlayView(self, didSelectElementID: element.id)
-                delegate?.overlayView(self, didRequestEditRichText: element)
+                if selectedElementID == element.id {
+                    // Already selected: tapping again opens the formatting editor (or double-tap anytime)
+                    delegate?.overlayView(self, didRequestEditRichText: element)
+                } else {
+                    // First tap selects immediately so user can drag, resize 8 handles, or rotate right away!
+                    delegate?.overlayView(self, didSelectElementID: element.id)
+                    HapticFeedbackEngine.shared.toolSelected(at: point)
+                }
+            } else if selectedElementID != nil {
+                // Tap empty space while a text box is selected -> deselect cleanly first
+                delegate?.overlayView(self, didSelectElementID: nil)
             } else {
                 delegate?.overlayView(self, didRequestCreateRichTextAt: point)
             }
@@ -575,6 +610,13 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
                     let center = selectionChromeView.center
                     let angle = atan2(point.y - center.y, point.x - center.x)
                     activeDrag = .rotateKnob(id: selectedID, center: center, lastAngle: angle)
+                    selectionChromeView.setRotationBadgeVisible(true)
+                    delegate?.overlayViewDidBeginContinuousTransform(self)
+                    return
+                }
+                if let edgeIdx = selectionChromeView.hitEdgeHandleIndex(pointInChrome) {
+                    let edges: [ResizeEdge] = [.top, .right, .bottom, .left]
+                    activeDrag = .resizeEdge(id: selectedID, edge: edges[edgeIdx], lastPoint: point)
                     delegate?.overlayViewDidBeginContinuousTransform(self)
                     return
                 }
@@ -587,6 +629,10 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
 
             // Otherwise check if dragging an element body
             if let hit = hitTestElement(at: point) {
+                if interactionMode == .richText && hit.kind != .richText {
+                    activeDrag = .none
+                    return
+                }
                 if selectedElementID != hit.id {
                     delegate?.overlayView(self, didSelectElementID: hit.id)
                 }
@@ -611,13 +657,24 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
                 activeDrag = .moveElement(id: id, lastPoint: point)
                 translateElement(id: id, dx: dx, dy: dy, anchorLocation: point)
 
-            case .resizeCorner(let id, _, let lastPoint):
-                let center = selectionChromeView.center
-                let prevDist = max(16, hypot(lastPoint.x - center.x, lastPoint.y - center.y))
-                let currDist = max(16, hypot(point.x - center.x, point.y - center.y))
-                let ratio = currDist / prevDist
-                activeDrag = .resizeCorner(id: id, cornerIndex: 0, lastPoint: point)
-                scaleElement(id: id, factor: ratio)
+            case .resizeCorner(let id, let cornerIndex, let lastPoint):
+                let dx = point.x - lastPoint.x
+                let dy = point.y - lastPoint.y
+                activeDrag = .resizeCorner(id: id, cornerIndex: cornerIndex, lastPoint: point)
+                if overlayState.kind(for: id) == .richText {
+                    resizeRichTextBox(id: id, cornerIndex: cornerIndex, worldDelta: CGPoint(x: dx, y: dy))
+                } else {
+                    let center = selectionChromeView.center
+                    let prevDist = max(16, hypot(lastPoint.x - center.x, lastPoint.y - center.y))
+                    let currDist = max(16, hypot(point.x - center.x, point.y - center.y))
+                    scaleElement(id: id, factor: currDist / prevDist)
+                }
+
+            case .resizeEdge(let id, let edge, let lastPoint):
+                let dx = point.x - lastPoint.x
+                let dy = point.y - lastPoint.y
+                activeDrag = .resizeEdge(id: id, edge: edge, lastPoint: point)
+                resizeElementEdge(id: id, edge: edge, worldDelta: CGPoint(x: dx, y: dy))
 
             case .rotateKnob(let id, let center, let lastAngle):
                 let currAngle = atan2(point.y - center.y, point.x - center.x)
@@ -627,6 +684,7 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
             }
 
         case .ended, .cancelled, .failed:
+            selectionChromeView.setRotationBadgeVisible(false)
             if case .none = activeDrag {
                 // Nothing to commit
             } else {
@@ -755,6 +813,91 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
         drawSnapGuides(verticalCenter: showGuideX, horizontalCenter: showGuideY)
     }
 
+    /// Independently resizes a rotated Rich Text box from any of its 4 corners while keeping the opposite corner anchored.
+    private func resizeRichTextBox(id: UUID, cornerIndex: Int, worldDelta: CGPoint) {
+        delegate?.overlayView(self) { state in
+            guard let idx = state.textElements.firstIndex(where: { $0.id == id }) else { return }
+            let rot = CGFloat(state.textElements[idx].transform.rotationRadians)
+            let cosR = cos(-rot)
+            let sinR = sin(-rot)
+            // Project world delta into box's local unrotated axes
+            let localDX = worldDelta.x * cosR - worldDelta.y * sinR
+            let localDY = worldDelta.x * sinR + worldDelta.y * cosR
+
+            // Corner indices: 0=TL, 1=TR, 2=BR, 3=BL
+            let signX: CGFloat = (cornerIndex == 1 || cornerIndex == 2) ? 1.0 : -1.0
+            let signY: CGFloat = (cornerIndex == 2 || cornerIndex == 3) ? 1.0 : -1.0
+
+            let oldW = CGFloat(state.textElements[idx].transform.size.width)
+            let oldH = CGFloat(state.textElements[idx].transform.size.height)
+            let newW = max(110, min(780, oldW + localDX * signX))
+            let newH = max(48, min(960, oldH + localDY * signY))
+            let appliedDW = newW - oldW
+            let appliedDH = newH - oldH
+
+            // Shift center by half the applied delta along rotated axes so opposite corner stays pinned!
+            let shiftLocalX = appliedDW * 0.5 * signX
+            let shiftLocalY = appliedDH * 0.5 * signY
+            let cosFwd = cos(rot)
+            let sinFwd = sin(rot)
+            let worldShiftX = shiftLocalX * cosFwd - shiftLocalY * sinFwd
+            let worldShiftY = shiftLocalX * sinFwd + shiftLocalY * cosFwd
+
+            state.textElements[idx].transform.size.width = Double(newW)
+            state.textElements[idx].transform.size.height = Double(newH)
+            state.textElements[idx].transform.center.x += Double(worldShiftX)
+            state.textElements[idx].transform.center.y += Double(worldShiftY)
+        }
+    }
+
+    /// Independently adjusts width or height from any of the 4 side midpoint handles while keeping the opposite edge anchored.
+    private func resizeElementEdge(id: UUID, edge: ResizeEdge, worldDelta: CGPoint) {
+        delegate?.overlayView(self) { state in
+            func applyEdgeResize(transform: inout ElementTransform, minW: CGFloat, maxW: CGFloat, minH: CGFloat, maxH: CGFloat) {
+                let rot = CGFloat(transform.rotationRadians)
+                let cosR = cos(-rot)
+                let sinR = sin(-rot)
+                let localDX = worldDelta.x * cosR - worldDelta.y * sinR
+                let localDY = worldDelta.x * sinR + worldDelta.y * cosR
+
+                let oldW = CGFloat(transform.size.width)
+                let oldH = CGFloat(transform.size.height)
+                var newW = oldW
+                var newH = oldH
+                var shiftLocalX: CGFloat = 0
+                var shiftLocalY: CGFloat = 0
+
+                switch edge {
+                case .right:
+                    newW = max(minW, min(maxW, oldW + localDX))
+                    shiftLocalX = (newW - oldW) * 0.5
+                case .left:
+                    newW = max(minW, min(maxW, oldW - localDX))
+                    shiftLocalX = -(newW - oldW) * 0.5
+                case .bottom:
+                    newH = max(minH, min(maxH, oldH + localDY))
+                    shiftLocalY = (newH - oldH) * 0.5
+                case .top:
+                    newH = max(minH, min(maxH, oldH - localDY))
+                    shiftLocalY = -(newH - oldH) * 0.5
+                }
+
+                let cosFwd = cos(rot)
+                let sinFwd = sin(rot)
+                transform.size.width = Double(newW)
+                transform.size.height = Double(newH)
+                transform.center.x += Double(shiftLocalX * cosFwd - shiftLocalY * sinFwd)
+                transform.center.y += Double(shiftLocalX * sinFwd + shiftLocalY * cosFwd)
+            }
+
+            if let idx = state.textElements.firstIndex(where: { $0.id == id }) {
+                applyEdgeResize(transform: &state.textElements[idx].transform, minW: 110, maxW: 780, minH: 48, maxH: 960)
+            } else if let idx = state.imageElements.firstIndex(where: { $0.id == id }) {
+                applyEdgeResize(transform: &state.imageElements[idx].transform, minW: 60, maxW: 760, minH: 60, maxH: 960)
+            }
+        }
+    }
+
     private func scaleElement(id: UUID, factor: CGFloat) {
         let clampedFactor = max(0.75, min(1.35, Double(factor)))
         delegate?.overlayView(self) { state in
@@ -875,19 +1018,27 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
 
     public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer == pinchGesture || gestureRecognizer == rotationGesture {
-            return interactionMode == .objectSelect && selectedElementID != nil
+            return canShowSelectionChromeInCurrentMode && selectedElementID != nil
         }
         if gestureRecognizer == panGesture {
-            guard interactionMode == .objectSelect else { return false }
+            guard canShowSelectionChromeInCurrentMode else { return false }
             let loc = gestureRecognizer.location(in: self)
             if !floatingToolbar.isHidden && floatingToolbar.frame.contains(loc) { return false }
             if !selectionChromeView.isHidden {
                 let pt = convert(loc, to: selectionChromeView)
-                if selectionChromeView.hitsRotationKnob(pt) || selectionChromeView.hitCornerHandleIndex(pt) != nil {
+                if selectionChromeView.hitsRotationKnob(pt)
+                    || selectionChromeView.hitEdgeHandleIndex(pt) != nil
+                    || selectionChromeView.hitCornerHandleIndex(pt) != nil {
                     return true
                 }
             }
-            return hitTestElement(at: loc) != nil
+            if let hit = hitTestElement(at: loc) {
+                if interactionMode == .richText {
+                    return hit.kind == .richText
+                }
+                return true
+            }
+            return false
         }
         return true
     }
@@ -1138,16 +1289,18 @@ private final class AudioOverlayCardView: UIView {
     }
 }
 
-// MARK: - Selection Bounding Box + 4 Resize Corners + Rotation Knob
+// MARK: - Selection Bounding Box + 8 Resize Handles (4 Corners + 4 Side Pills) + Rotation Knob
 
 private final class SelectionChromeOverlayView: UIView {
     private let borderLayer = CAShapeLayer()
     private let stemLayer = CAShapeLayer()
     private let rotationKnobView = UIImageView()
+    private let angleBadgeLabel = UILabel()
     private var cornerViews: [UIView] = []
+    private var edgeViews: [UIView] = []
 
     private let knobOffset: CGFloat = 34
-    private let pad: CGFloat = 48
+    private let pad: CGFloat = 54
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1163,23 +1316,51 @@ private final class SelectionChromeOverlayView: UIView {
         stemLayer.lineWidth = 1.6
         layer.addSublayer(stemLayer)
 
-        rotationKnobView.frame = CGRect(x: 0, y: 0, width: 26, height: 26)
-        rotationKnobView.layer.cornerRadius = 13
+        rotationKnobView.frame = CGRect(x: 0, y: 0, width: 28, height: 28)
+        rotationKnobView.layer.cornerRadius = 14
         rotationKnobView.backgroundColor = .systemBlue
         rotationKnobView.tintColor = .white
         rotationKnobView.contentMode = .center
-        let rotCfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)
+        let rotCfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .bold)
         rotationKnobView.image = UIImage(systemName: "arrow.triangle.2.circlepath", withConfiguration: rotCfg)
         addSubview(rotationKnobView)
 
+        angleBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .bold)
+        angleBadgeLabel.textColor = .white
+        angleBadgeLabel.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.92)
+        angleBadgeLabel.textAlignment = .center
+        angleBadgeLabel.layer.cornerRadius = 9
+        angleBadgeLabel.layer.masksToBounds = true
+        angleBadgeLabel.isHidden = true
+        addSubview(angleBadgeLabel)
+
         for _ in 0..<4 {
-            let dot = UIView(frame: CGRect(x: 0, y: 0, width: 14, height: 14))
-            dot.layer.cornerRadius = 7
+            let dot = UIView(frame: CGRect(x: 0, y: 0, width: 15, height: 15))
+            dot.layer.cornerRadius = 7.5
             dot.backgroundColor = .white
             dot.layer.borderColor = UIColor.systemBlue.cgColor
             dot.layer.borderWidth = 2.4
             addSubview(dot)
             cornerViews.append(dot)
+        }
+
+        // 4 side midpoint pill handles: 0=Top, 1=Right, 2=Bottom, 3=Left
+        for idx in 0..<4 {
+            let isHorizontal = (idx == 0 || idx == 2)
+            let pill = UIView(
+                frame: CGRect(
+                    x: 0,
+                    y: 0,
+                    width: isHorizontal ? 24 : 10,
+                    height: isHorizontal ? 10 : 24
+                )
+            )
+            pill.layer.cornerRadius = 5
+            pill.backgroundColor = .white
+            pill.layer.borderColor = UIColor.systemBlue.cgColor
+            pill.layer.borderWidth = 2.2
+            addSubview(pill)
+            edgeViews.append(pill)
         }
     }
 
@@ -1187,7 +1368,17 @@ private final class SelectionChromeOverlayView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(center: CGPoint, size: CGSize, rotationRadians: CGFloat, isLocked: Bool) {
+    func setRotationBadgeVisible(_ visible: Bool) {
+        angleBadgeLabel.isHidden = !visible
+    }
+
+    func configure(
+        center: CGPoint,
+        size: CGSize,
+        rotationRadians: CGFloat,
+        isLocked: Bool,
+        showsEdgeHandles: Bool = false
+    ) {
         transform = .identity
         let totalW = size.width + pad * 2
         let totalH = size.height + pad * 2
@@ -1201,11 +1392,15 @@ private final class SelectionChromeOverlayView: UIView {
 
         let stem = UIBezierPath()
         stem.move(to: CGPoint(x: boxRect.midX, y: boxRect.minY))
-        stem.addLine(to: CGPoint(x: boxRect.midX, y: boxRect.minY - knobOffset + 13))
+        stem.addLine(to: CGPoint(x: boxRect.midX, y: boxRect.minY - knobOffset + 14))
         stemLayer.path = isLocked ? nil : stem.cgPath
 
         rotationKnobView.center = CGPoint(x: boxRect.midX, y: boxRect.minY - knobOffset)
         rotationKnobView.isHidden = isLocked
+
+        let deg = Int(round((rotationRadians * 180.0 / .pi).truncatingRemainder(dividingBy: 360)))
+        angleBadgeLabel.text = "\(deg)°"
+        angleBadgeLabel.frame = CGRect(x: boxRect.midX + 18, y: boxRect.minY - knobOffset - 10, width: 42, height: 20)
 
         let corners = [
             CGPoint(x: boxRect.minX, y: boxRect.minY),
@@ -1218,17 +1413,37 @@ private final class SelectionChromeOverlayView: UIView {
             cornerViews[idx].isHidden = isLocked
         }
 
+        let edges = [
+            CGPoint(x: boxRect.midX, y: boxRect.minY), // Top
+            CGPoint(x: boxRect.maxX, y: boxRect.midY), // Right
+            CGPoint(x: boxRect.midX, y: boxRect.maxY), // Bottom
+            CGPoint(x: boxRect.minX, y: boxRect.midY)  // Left
+        ]
+        for (idx, pt) in edges.enumerated() {
+            edgeViews[idx].center = pt
+            edgeViews[idx].isHidden = isLocked || !showsEdgeHandles
+        }
+
         transform = CGAffineTransform(rotationAngle: rotationRadians)
     }
 
     func hitsRotationKnob(_ localPoint: CGPoint) -> Bool {
         guard !rotationKnobView.isHidden else { return false }
-        return hypot(localPoint.x - rotationKnobView.center.x, localPoint.y - rotationKnobView.center.y) <= 24
+        return hypot(localPoint.x - rotationKnobView.center.x, localPoint.y - rotationKnobView.center.y) <= 26
     }
 
     func hitCornerHandleIndex(_ localPoint: CGPoint) -> Int? {
         for (idx, dot) in cornerViews.enumerated() where !dot.isHidden {
             if hypot(localPoint.x - dot.center.x, localPoint.y - dot.center.y) <= 22 {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    func hitEdgeHandleIndex(_ localPoint: CGPoint) -> Int? {
+        for (idx, pill) in edgeViews.enumerated() where !pill.isHidden {
+            if hypot(localPoint.x - pill.center.x, localPoint.y - pill.center.y) <= 22 {
                 return idx
             }
         }

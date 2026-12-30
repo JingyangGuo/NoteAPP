@@ -13,10 +13,19 @@ public struct NotebookCoverView: View {
     public let customCoverImage: UIImage?
     public let showTitleOverlayOnCustomImage: Bool
     public let customCoverDimOpacity: Double
+    public let titleOffsetX: Double
+    public let titleOffsetY: Double
+    public var isTitleDraggable: Bool
+    public var onTitleOffsetChanged: ((Double, Double) -> Void)?
     public let paperTemplate: PaperTemplate
     public let pageCount: Int
     public let isFavorite: Bool
     public var showsBadges: Bool
+
+    @State private var dragStartOffset: CGPoint?
+    @State private var isDraggingTitle: Bool = false
+    @State private var snappedX: Bool = false
+    @State private var snappedY: Bool = false
 
     public init(
         title: String,
@@ -28,6 +37,10 @@ public struct NotebookCoverView: View {
         customCoverImage: UIImage? = nil,
         showTitleOverlayOnCustomImage: Bool = true,
         customCoverDimOpacity: Double = 0.18,
+        titleOffsetX: Double = 0.0,
+        titleOffsetY: Double = 0.0,
+        isTitleDraggable: Bool = false,
+        onTitleOffsetChanged: ((Double, Double) -> Void)? = nil,
         paperTemplate: PaperTemplate,
         pageCount: Int = 1,
         isFavorite: Bool = false,
@@ -42,6 +55,10 @@ public struct NotebookCoverView: View {
         self.customCoverImage = customCoverImage
         self.showTitleOverlayOnCustomImage = showTitleOverlayOnCustomImage
         self.customCoverDimOpacity = customCoverDimOpacity
+        self.titleOffsetX = titleOffsetX
+        self.titleOffsetY = titleOffsetY
+        self.isTitleDraggable = isTitleDraggable
+        self.onTitleOffsetChanged = onTitleOffsetChanged
         self.paperTemplate = paperTemplate
         self.pageCount = pageCount
         self.isFavorite = isFavorite
@@ -65,6 +82,10 @@ public struct NotebookCoverView: View {
             customCoverImage: loadedCover,
             showTitleOverlayOnCustomImage: notebook.customCoverShowTitleOverlay,
             customCoverDimOpacity: notebook.customCoverDimOpacity,
+            titleOffsetX: notebook.coverTitleOffsetX,
+            titleOffsetY: notebook.coverTitleOffsetY,
+            isTitleDraggable: false,
+            onTitleOffsetChanged: nil,
             paperTemplate: notebook.defaultPaperTemplate,
             pageCount: notebook.pageCount,
             isFavorite: notebook.isFavorite,
@@ -119,6 +140,28 @@ public struct NotebookCoverView: View {
                 // Front hardcover surface
                 ZStack {
                     coverSurface(width: width - pageEdgeThickness, height: height)
+
+                    // Center magnetic snap crosshairs shown while dragging cover title
+                    if isTitleDraggable && isDraggingTitle {
+                        Canvas { ctx, sz in
+                            var guides = Path()
+                            if snappedX {
+                                guides.move(to: CGPoint(x: sz.width * 0.5, y: 0))
+                                guides.addLine(to: CGPoint(x: sz.width * 0.5, y: sz.height))
+                            }
+                            if snappedY {
+                                guides.move(to: CGPoint(x: 0, y: sz.height * 0.5))
+                                guides.addLine(to: CGPoint(x: sz.width, y: sz.height * 0.5))
+                            }
+                            ctx.stroke(
+                                guides,
+                                with: .color(Color.white.opacity(0.8)),
+                                style: StrokeStyle(lineWidth: 1.2, dash: [4, 3])
+                            )
+                        }
+                        .allowsHitTesting(false)
+                    }
+
                     coverContentOverlay(width: width - pageEdgeThickness, height: height)
 
                     // Subtle top-left gloss & inner bevel border
@@ -376,6 +419,69 @@ public struct NotebookCoverView: View {
 
             Spacer(minLength: 4)
 
+            titleBlockView(width: width, height: height, isCompact: isCompact, cleanSubtitle: cleanSubtitle, cleanSymbol: cleanSymbol)
+                .overlay {
+                    if isTitleDraggable && (customCoverImage == nil || showTitleOverlayOnCustomImage) {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(
+                                isDraggingTitle ? Color.white : Color.white.opacity(0.55),
+                                style: StrokeStyle(lineWidth: isDraggingTitle ? 1.8 : 1.0, dash: [4, 3])
+                            )
+                            .padding(-3)
+                    }
+                }
+                .offset(
+                    x: CGFloat(titleOffsetX) * width,
+                    y: CGFloat(titleOffsetY) * height
+                )
+                .gesture(
+                    DragGesture(minimumDistance: 2)
+                        .onChanged { value in
+                            guard isTitleDraggable else { return }
+                            if dragStartOffset == nil {
+                                dragStartOffset = CGPoint(x: titleOffsetX, y: titleOffsetY)
+                                isDraggingTitle = true
+                            }
+                            guard let start = dragStartOffset else { return }
+                            let rawX = max(-0.34, min(0.34, Double(start.x) + Double(value.translation.width / max(1, width))))
+                            let rawY = max(-0.36, min(0.36, Double(start.y) + Double(value.translation.height / max(1, height))))
+
+                            let snapThreshold = 0.032
+                            let newSnappedX = abs(rawX) < snapThreshold
+                            let newSnappedY = abs(rawY) < snapThreshold
+                            if (newSnappedX && !snappedX) || (newSnappedY && !snappedY) {
+                                UISelectionFeedbackGenerator().selectionChanged()
+                            }
+                            snappedX = newSnappedX
+                            snappedY = newSnappedY
+
+                            let finalX = newSnappedX ? 0.0 : rawX
+                            let finalY = newSnappedY ? 0.0 : rawY
+                            onTitleOffsetChanged?(finalX, finalY)
+                        }
+                        .onEnded { _ in
+                            dragStartOffset = nil
+                            isDraggingTitle = false
+                            snappedX = false
+                            snappedY = false
+                        }
+                )
+
+            Spacer(minLength: 4)
+        }
+        .padding(.leading, leftInset)
+        .padding(.trailing, max(10, width * 0.09))
+        .padding(.vertical, max(10, height * 0.075))
+    }
+
+    @ViewBuilder
+    private func titleBlockView(
+        width: CGFloat,
+        height: CGFloat,
+        isCompact: Bool,
+        cleanSubtitle: String,
+        cleanSymbol: String
+    ) -> some View {
             if customCoverImage != nil {
                 if showTitleOverlayOnCustomImage {
                     VStack(alignment: .leading, spacing: 4) {
@@ -492,11 +598,5 @@ public struct NotebookCoverView: View {
                     }
                 }
             }
-
-            Spacer(minLength: 4)
-        }
-        .padding(.leading, leftInset)
-        .padding(.trailing, max(10, width * 0.09))
-        .padding(.vertical, max(10, height * 0.075))
     }
 }

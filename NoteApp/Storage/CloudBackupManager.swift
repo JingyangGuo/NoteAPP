@@ -31,6 +31,8 @@ public struct BackupNotebookRecord: Codable, Sendable {
     public let coverBadgeSymbol: String
     public let customCoverShowTitleOverlay: Bool
     public let customCoverDimOpacity: Double
+    public let coverTitleOffsetX: Double?
+    public let coverTitleOffsetY: Double?
     public let defaultPaperTemplateRaw: String
     public let defaultPaperColorRaw: String
     public let defaultPageSizeRaw: String
@@ -239,6 +241,8 @@ public final class CloudBackupManager {
                     coverBadgeSymbol: $0.coverBadgeSymbol,
                     customCoverShowTitleOverlay: $0.customCoverShowTitleOverlay,
                     customCoverDimOpacity: $0.customCoverDimOpacity,
+                    coverTitleOffsetX: $0.coverTitleOffsetX,
+                    coverTitleOffsetY: $0.coverTitleOffsetY,
                     defaultPaperTemplateRaw: $0.defaultPaperTemplateRaw,
                     defaultPaperColorRaw: $0.defaultPaperColorRaw,
                     defaultPageSizeRaw: $0.defaultPageSizeRaw,
@@ -450,6 +454,8 @@ public final class CloudBackupManager {
                 coverBadgeSymbol: rec.coverBadgeSymbol,
                 customCoverShowTitleOverlay: rec.customCoverShowTitleOverlay,
                 customCoverDimOpacity: rec.customCoverDimOpacity,
+                coverTitleOffsetX: rec.coverTitleOffsetX ?? 0.0,
+                coverTitleOffsetY: rec.coverTitleOffsetY ?? 0.0,
                 defaultPaperTemplate: PaperTemplate(rawValue: rec.defaultPaperTemplateRaw) ?? .ruled,
                 defaultPaperColor: PaperColor(rawValue: rec.defaultPaperColorRaw) ?? .warmCream,
                 defaultPageSize: PageSizePreset(rawValue: rec.defaultPageSizeRaw) ?? .a4Portrait,

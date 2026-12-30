@@ -19,6 +19,8 @@ public final class Notebook {
     public var coverBadgeSymbol: String = ""
     public var customCoverShowTitleOverlay: Bool = true
     public var customCoverDimOpacity: Double = 0.18
+    public var coverTitleOffsetX: Double = 0.0
+    public var coverTitleOffsetY: Double = 0.0
 
     public var defaultPaperTemplateRaw: String
     public var defaultPaperColorRaw: String
@@ -46,6 +48,8 @@ public final class Notebook {
         coverBadgeSymbol: String = "",
         customCoverShowTitleOverlay: Bool = true,
         customCoverDimOpacity: Double = 0.18,
+        coverTitleOffsetX: Double = 0.0,
+        coverTitleOffsetY: Double = 0.0,
         defaultPaperTemplate: PaperTemplate = .ruled,
         defaultPaperColor: PaperColor = .warmCream,
         defaultPageSize: PageSizePreset = .a4Portrait,
@@ -68,6 +72,8 @@ public final class Notebook {
         self.coverBadgeSymbol = coverBadgeSymbol
         self.customCoverShowTitleOverlay = customCoverShowTitleOverlay
         self.customCoverDimOpacity = customCoverDimOpacity
+        self.coverTitleOffsetX = coverTitleOffsetX
+        self.coverTitleOffsetY = coverTitleOffsetY
         self.defaultPaperTemplateRaw = defaultPaperTemplate.rawValue
         self.defaultPaperColorRaw = defaultPaperColor.rawValue
         self.defaultPageSizeRaw = defaultPageSize.rawValue
