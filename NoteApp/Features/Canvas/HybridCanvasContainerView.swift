@@ -33,9 +33,10 @@ public final class HybridCanvasContainerView: UIView {
     private let radialPaletteView = RadialToolPaletteView()
     private let pencilController = PencilProInteractionController()
 
-    // Finger-only page-flip gestures (never triggered by Apple Pencil)
-    private lazy var fingerSwipeLeft = UISwipeGestureRecognizer(target: self, action: #selector(handleFingerSwipeLeft))
-    private lazy var fingerSwipeRight = UISwipeGestureRecognizer(target: self, action: #selector(handleFingerSwipeRight))
+    // GoodNotes-style edge-pull page-turn indicator pill & state (replaces overly sensitive UISwipeGestureRecognizer)
+    private let pagePullIndicatorView = EdgePagePullIndicatorView()
+    private var armedEdgePullDirection: PageFlipDirection?
+    private var didFireEdgePullHaptic: Bool = false
 
     // Draw & Hold stillness detector (concurrent non-cancelling gesture on PKCanvasView)
     private lazy var shapeHoldTracker = UIPanGestureRecognizer(target: self, action: #selector(handleShapeHoldTracking(_:)))
@@ -200,7 +201,9 @@ public final class HybridCanvasContainerView: UIView {
         shapeHoldTracker.delegate = self
         pkCanvasView.addGestureRecognizer(shapeHoldTracker)
 
-        // 3. Viewport-space Apple Pencil Pro Radial Squeeze Palette
+        // 3. Viewport-space Edge-Pull Page Turn Indicator & Apple Pencil Pro Radial Squeeze Palette
+        pagePullIndicatorView.isHidden = true
+        addSubview(pagePullIndicatorView)
         addSubview(radialPaletteView)
 
         radialPaletteView.onSelectAction = { [weak self] action in
@@ -209,20 +212,6 @@ public final class HybridCanvasContainerView: UIView {
             self.executeToolRequestIfNeeded(from: vm)
             self.syncModeAndToolPicker(from: vm)
         }
-
-        // 4. Finger-only horizontal swipe gestures for hand-pencil coordination
-        let fingerTouchType = NSNumber(value: UITouch.TouchType.direct.rawValue)
-        fingerSwipeLeft.direction = .left
-        fingerSwipeLeft.numberOfTouchesRequired = 1
-        fingerSwipeLeft.allowedTouchTypes = [fingerTouchType]
-        fingerSwipeLeft.delegate = self
-        addGestureRecognizer(fingerSwipeLeft)
-
-        fingerSwipeRight.direction = .right
-        fingerSwipeRight.numberOfTouchesRequired = 1
-        fingerSwipeRight.allowedTouchTypes = [fingerTouchType]
-        fingerSwipeRight.delegate = self
-        addGestureRecognizer(fingerSwipeRight)
 
         // Attach PencilKit ToolPicker observers
         toolPicker.addObserver(pkCanvasView)
@@ -897,30 +886,134 @@ public final class HybridCanvasContainerView: UIView {
         }
     }
 
-    @objc private func handleFingerSwipeLeft() {
-        guard canPerformFingerPageSwipe() else { return }
-        onSwipeNextPage?()
-    }
-
-    @objc private func handleFingerSwipeRight() {
-        guard canPerformFingerPageSwipe() else { return }
-        onSwipePreviousPage?()
-    }
-
-    private func canPerformFingerPageSwipe() -> Bool {
+    private func canPerformEdgePullPageTurn() -> Bool {
         guard let vm = viewModel else { return false }
-        // Never swipe pages while editing text, manipulating a selected object/textbox, or zoomed in closely
         if vm.editingRichTextID != nil || radialPaletteView.isPresented { return false }
         if (vm.interactionMode == .objectSelect || vm.interactionMode == .richText) && vm.selectedElementID != nil { return false }
-        if outerScrollView.zoomScale > lastFitZoomScale * 1.15 { return false }
+        if outerScrollView.isZooming || outerScrollView.isZoomBouncing { return false }
         return true
     }
 
-    public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if gestureRecognizer === fingerSwipeLeft || gestureRecognizer === fingerSwipeRight {
-            return canPerformFingerPageSwipe()
+    private func edgePullTriggerThreshold() -> CGFloat {
+        // When zoomed in, require a much more deliberate edge pull so panning around zoomed details never flips pages!
+        let isZoomedIn = outerScrollView.zoomScale > (lastFitZoomScale * 1.15)
+        return isZoomedIn ? 142.0 : 88.0
+    }
+
+    private func updateEdgePullPageTurnFeedback(for scrollView: UIScrollView) {
+        guard scrollView.isDragging, canPerformEdgePullPageTurn() else {
+            resetEdgePullIndicator(animated: true)
+            return
         }
-        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+
+        // Require clearly horizontal drag dominance so vertical/diagonal scrolling NEVER triggers page flip
+        let translation = scrollView.panGestureRecognizer.translation(in: self)
+        let absX = abs(translation.x)
+        let absY = abs(translation.y)
+        guard absX > 22 && absX > absY * 1.75 else {
+            resetEdgePullIndicator(animated: true)
+            return
+        }
+
+        let minOffsetX = -scrollView.adjustedContentInset.left
+        let maxOffsetX = max(minOffsetX, scrollView.contentSize.width - scrollView.bounds.width + scrollView.adjustedContentInset.right)
+        let pullNextDistance = scrollView.contentOffset.x - maxOffsetX
+        let pullPrevDistance = minOffsetX - scrollView.contentOffset.x
+
+        let threshold = edgePullTriggerThreshold()
+        let showThreshold: CGFloat = 20.0
+
+        if pullNextDistance > showThreshold && translation.x < 0 {
+            let progress = min(1.0, (pullNextDistance - showThreshold) / max(1, threshold - showThreshold))
+            let isArmed = pullNextDistance >= threshold
+            updateEdgePullPill(direction: .next, progress: progress, isArmed: isArmed)
+        } else if pullPrevDistance > showThreshold && translation.x > 0 {
+            let progress = min(1.0, (pullPrevDistance - showThreshold) / max(1, threshold - showThreshold))
+            let isArmed = pullPrevDistance >= threshold
+            updateEdgePullPill(direction: .previous, progress: progress, isArmed: isArmed)
+        } else {
+            resetEdgePullIndicator(animated: true)
+        }
+    }
+
+    private func updateEdgePullPill(direction: PageFlipDirection, progress: CGFloat, isArmed: Bool) {
+        if isArmed {
+            if armedEdgePullDirection != direction || !didFireEdgePullHaptic {
+                armedEdgePullDirection = direction
+                didFireEdgePullHaptic = true
+                let anchor = CGPoint(
+                    x: direction == .next ? bounds.width - 36 : 36,
+                    y: bounds.midY
+                )
+                HapticFeedbackEngine.shared.alignmentSnap(at: anchor)
+            }
+        } else {
+            armedEdgePullDirection = nil
+            didFireEdgePullHaptic = false
+        }
+
+        let isLastPage: Bool = {
+            guard let page = viewModel?.activePage, let nb = page.notebook else { return false }
+            return page.pageIndex >= max(0, nb.pageCount - 1)
+        }()
+        let isFirstPage: Bool = {
+            guard let page = viewModel?.activePage else { return true }
+            return page.pageIndex <= 0
+        }()
+
+        // Do not show previous-page trigger when already on page 1
+        if direction == .previous && isFirstPage {
+            armedEdgePullDirection = nil
+            resetEdgePullIndicator(animated: false)
+            return
+        }
+
+        let title: String
+        let symbol: String
+        if direction == .next {
+            if isLastPage {
+                title = isArmed ? "松手新建下一页" : "继续左拉新建页"
+                symbol = "plus.circle.fill"
+            } else {
+                title = isArmed ? "松手翻到下一页" : "继续左拉下一页"
+                symbol = "chevron.right.circle.fill"
+            }
+        } else {
+            title = isArmed ? "松手返回上一页" : "继续右拉上一页"
+            symbol = "chevron.left.circle.fill"
+        }
+
+        pagePullIndicatorView.configure(title: title, symbolName: symbol, progress: progress, isArmed: isArmed)
+        let pillSize = pagePullIndicatorView.intrinsicContentSize
+        let xPos: CGFloat = (direction == .next)
+            ? (bounds.width - pillSize.width - 18)
+            : 18
+        pagePullIndicatorView.frame = CGRect(
+            x: xPos,
+            y: bounds.midY - pillSize.height * 0.5,
+            width: pillSize.width,
+            height: pillSize.height
+        )
+        pagePullIndicatorView.isHidden = false
+        pagePullIndicatorView.alpha = max(0.35, min(1.0, progress * 1.35))
+    }
+
+    private func resetEdgePullIndicator(animated: Bool) {
+        armedEdgePullDirection = nil
+        didFireEdgePullHaptic = false
+        guard !pagePullIndicatorView.isHidden else { return }
+        if animated {
+            UIView.animate(withDuration: 0.16, delay: 0, options: [.beginFromCurrentState]) {
+                self.pagePullIndicatorView.alpha = 0
+            } completion: { _ in
+                if self.pagePullIndicatorView.alpha == 0 {
+                    self.pagePullIndicatorView.isHidden = true
+                }
+            }
+        } else {
+            pagePullIndicatorView.alpha = 0
+            pagePullIndicatorView.isHidden = true
+        }
     }
 
     private func currentRadialAction(for vm: CanvasViewModel) -> RadialQuickAction {
@@ -947,7 +1040,66 @@ extension HybridCanvasContainerView: UIScrollViewDelegate {
         pageContentView
     }
 
+    public func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        updateEdgePullPageTurnFeedback(for: scrollView)
+    }
+
+    public func scrollViewWillEndDragging(
+        _ scrollView: UIScrollView,
+        withVelocity velocity: CGPoint,
+        targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+        guard canPerformEdgePullPageTurn() else {
+            resetEdgePullIndicator(animated: true)
+            return
+        }
+
+        let translation = scrollView.panGestureRecognizer.translation(in: self)
+        let isStrictlyHorizontal = abs(translation.x) > abs(translation.y) * 2.0
+        let minOffsetX = -scrollView.adjustedContentInset.left
+        let maxOffsetX = max(minOffsetX, scrollView.contentSize.width - scrollView.bounds.width + scrollView.adjustedContentInset.right)
+        let pullNext = scrollView.contentOffset.x - maxOffsetX
+        let pullPrev = minOffsetX - scrollView.contentOffset.x
+
+        var triggeredDirection = armedEdgePullDirection
+
+        // Also allow a deliberate fast horizontal flick ONLY when already pulled past the page edge (not mid-page!)
+        if triggeredDirection == nil && isStrictlyHorizontal && outerScrollView.zoomScale <= lastFitZoomScale * 1.12 {
+            if pullNext >= 34 && velocity.x >= 1.35 {
+                triggeredDirection = .next
+            } else if pullPrev >= 34 && velocity.x <= -1.35 {
+                let isFirstPage = (viewModel?.activePage?.pageIndex ?? 0) <= 0
+                if !isFirstPage {
+                    triggeredDirection = .previous
+                }
+            }
+        }
+
+        resetEdgePullIndicator(animated: true)
+
+        if let direction = triggeredDirection {
+            // Stop bounce inertia smoothly as the 3D page-turn begins
+            targetContentOffset.pointee = scrollView.contentOffset
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                switch direction {
+                case .next:
+                    self.onSwipeNextPage?()
+                case .previous:
+                    self.onSwipePreviousPage?()
+                }
+            }
+        }
+    }
+
+    public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate {
+            resetEdgePullIndicator(animated: true)
+        }
+    }
+
     public func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        resetEdgePullIndicator(animated: false)
         centerPageContentIfNeeded()
         // CRITICAL: Do NOT mutate `@Observable viewModel.currentZoomScale` mid-pinch,
         // otherwise SwiftUI triggers `updateUIView` on every pinch frame and can interrupt zoom!
@@ -969,11 +1121,6 @@ extension HybridCanvasContainerView: UIGestureRecognizerDelegate {
     ) -> Bool {
         if gestureRecognizer === shapeHoldTracker {
             return true
-        }
-        // Allow finger swipe recognizers to coexist with outerScrollView pan/pinch so 2-finger zoom is instant.
-        if gestureRecognizer === fingerSwipeLeft || gestureRecognizer === fingerSwipeRight {
-            return otherGestureRecognizer === outerScrollView.panGestureRecognizer
-                || otherGestureRecognizer === outerScrollView.pinchGestureRecognizer
         }
         return false
     }
@@ -1196,5 +1343,78 @@ extension HybridCanvasContainerView: InteractiveOverlayViewDelegate {
 
     public func overlayView(_ overlayView: InteractiveOverlayView, didToggleAudioPlayback element: AudioElement) {
         onToggleAudioHandler?(element)
+    }
+}
+
+// MARK: - Tactile Edge-Pull Page Turn Indicator Pill
+
+private final class EdgePagePullIndicatorView: UIView {
+    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let iconView = UIImageView()
+    private let titleLabel = UILabel()
+    private let stackView = UIStackView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+
+        blurView.layer.cornerRadius = 18
+        blurView.layer.masksToBounds = true
+        blurView.layer.borderWidth = 1.2
+        blurView.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
+        addSubview(blurView)
+
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.16
+        layer.shadowRadius = 12
+        layer.shadowOffset = CGSize(width: 0, height: 4)
+
+        iconView.contentMode = .scaleAspectFit
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = .label
+
+        stackView.axis = .horizontal
+        stackView.alignment = .center
+        stackView.spacing = 6
+        stackView.addArrangedSubview(iconView)
+        stackView.addArrangedSubview(titleLabel)
+        blurView.contentView.addSubview(stackView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var intrinsicContentSize: CGSize {
+        let textW = (titleLabel.text as NSString?)?.size(withAttributes: [.font: titleLabel.font as Any]).width ?? 80
+        return CGSize(width: ceil(textW) + 46, height: 36)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        blurView.frame = bounds
+        stackView.frame = bounds.insetBy(dx: 12, dy: 4)
+    }
+
+    func configure(title: String, symbolName: String, progress: CGFloat, isArmed: Bool) {
+        titleLabel.text = title
+        let cfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        iconView.image = UIImage(systemName: symbolName, withConfiguration: cfg)
+
+        if isArmed {
+            blurView.contentView.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.90)
+            blurView.layer.borderColor = UIColor.systemBlue.cgColor
+            iconView.tintColor = .white
+            titleLabel.textColor = .white
+            transform = CGAffineTransform(scaleX: 1.04, y: 1.04)
+        } else {
+            blurView.contentView.backgroundColor = .clear
+            blurView.layer.borderColor = UIColor.separator.withAlphaComponent(0.4).cgColor
+            iconView.tintColor = .secondaryLabel
+            titleLabel.textColor = .label
+            let s = 0.92 + 0.08 * progress
+            transform = CGAffineTransform(scaleX: s, y: s)
+        }
+        setNeedsLayout()
     }
 }
