@@ -178,7 +178,7 @@ public struct ImageCropEditorSheet: View {
                 }
             }
         }
-        .frame(minWidth: 760, minHeight: 540)
+        .adaptiveSheetFrame(idealWidth: 760, idealHeight: 540)
     }
 
     // MARK: - Interactive Crop Stage

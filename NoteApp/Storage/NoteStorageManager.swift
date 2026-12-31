@@ -666,22 +666,69 @@ public final class NoteStorageManager: @unchecked Sendable {
     }
 
     public func duplicatePageStorage(from sourcePageID: UUID, to targetPageID: UUID, in notebookID: UUID) throws {
+        _ = try copyPageStorage(
+            from: sourcePageID,
+            in: notebookID,
+            to: targetPageID,
+            in: notebookID,
+            pdfBackgroundFileName: nil
+        )
+    }
+
+    /// Copies a page's entire storage directory (`PKDrawing`, overlay JSON, thumbnail, Media/)
+    /// within the same notebook or across notebooks, also replicating its shared PDF background if needed.
+    /// Returns the PDF background file name valid in `targetNotebookID` (or `nil` if the page has no PDF).
+    @discardableResult
+    public func copyPageStorage(
+        from sourcePageID: UUID,
+        in sourceNotebookID: UUID,
+        to targetPageID: UUID,
+        in targetNotebookID: UUID,
+        pdfBackgroundFileName: String? = nil
+    ) throws -> String? {
         try ioQueue.sync {
-            let sourceDir = pageDirectory(pageID: sourcePageID, in: notebookID)
-            let targetDir = pageDirectory(pageID: targetPageID, in: notebookID)
+            let sourceDir = pageDirectory(pageID: sourcePageID, in: sourceNotebookID)
+            let targetDir = pageDirectory(pageID: targetPageID, in: targetNotebookID)
             let fm = FileManager()
 
-            guard fm.fileExists(atPath: sourceDir.path) else {
+            if fm.fileExists(atPath: sourceDir.path) {
+                try ensureDirectoryExists(targetDir.deletingLastPathComponent())
+                if fm.fileExists(atPath: targetDir.path) {
+                    try fm.removeItem(at: targetDir)
+                }
+                try fm.copyItem(at: sourceDir, to: targetDir)
+            } else {
                 try ensureDirectoryExists(targetDir)
-                return
             }
 
-            try ensureDirectoryExists(targetDir.deletingLastPathComponent())
-            if fm.fileExists(atPath: targetDir.path) {
-                try fm.removeItem(at: targetDir)
+            guard let pdfName = pdfBackgroundFileName, !pdfName.isEmpty else {
+                return nil
             }
-            try fm.copyItem(at: sourceDir, to: targetDir)
+            if sourceNotebookID == targetNotebookID {
+                return pdfName
+            }
+
+            let sourcePDFURL = pdfURL(fileName: pdfName, in: sourceNotebookID)
+            guard fm.fileExists(atPath: sourcePDFURL.path) else {
+                return nil
+            }
+
+            let targetPDFDir = notebookPDFDirectory(notebookID: targetNotebookID)
+            try ensureDirectoryExists(targetPDFDir)
+            let targetPDFURL = targetPDFDir.appendingPathComponent(pdfName, isDirectory: false)
+            if !fm.fileExists(atPath: targetPDFURL.path) {
+                try fm.copyItem(at: sourcePDFURL, to: targetPDFURL)
+            }
+            return pdfName
         }
+    }
+
+    /// Evicts all in-memory decoded images (thumbnails, media images, custom covers).
+    /// Must be called after restoring a full-library backup snapshot from disk.
+    public func clearAllMemoryCaches() {
+        thumbnailCache.removeAllObjects()
+        mediaImageCache.removeAllObjects()
+        coverImageCache.removeAllObjects()
     }
 
     public func deletePageStorage(pageID: UUID, in notebookID: UUID) {

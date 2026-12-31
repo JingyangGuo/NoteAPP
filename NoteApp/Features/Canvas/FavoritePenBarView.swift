@@ -241,6 +241,6 @@ private struct FavoritePenEditorSheet: View {
                 }
             }
         }
-        .frame(minWidth: 440, minHeight: 460)
+        .adaptiveSheetFrame(idealWidth: 440, idealHeight: 460)
     }
 }

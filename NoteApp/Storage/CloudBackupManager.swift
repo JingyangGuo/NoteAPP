@@ -63,6 +63,9 @@ public struct BackupPageRecord: Codable, Sendable {
     public let deletedAt: Date?
     public let tagsCSV: String
     public let recognizedTextIndex: String
+    public let bookmarkLabel: String?
+    public let bookmarkColorHex: String?
+    public let bookmarkedAt: Date?
 }
 
 public struct LibraryBackupManifest: Codable, Sendable {
@@ -71,6 +74,7 @@ public struct LibraryBackupManifest: Codable, Sendable {
     public let folders: [BackupFolderRecord]
     public let notebooks: [BackupNotebookRecord]
     public let pages: [BackupPageRecord]
+    public let recallRecords: [PageRecallRecord]?
 }
 
 public struct BackupSnapshotInfo: Identifiable, Hashable, Sendable {
@@ -80,6 +84,11 @@ public struct BackupSnapshotInfo: Identifiable, Hashable, Sendable {
     public let createdAt: Date
     public let notebookCount: Int
     public let pageCount: Int
+    public let totalSizeBytes: Int64
+
+    public var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: totalSizeBytes, countStyle: .file)
+    }
 }
 
 /// Manages automatic and on-demand full-library backups & 1-tap restores (#19).
@@ -274,9 +283,13 @@ public final class CloudBackupManager {
                     customTemplateID: page.customTemplateID,
                     deletedAt: page.deletedAt,
                     tagsCSV: page.tagsCSV,
-                    recognizedTextIndex: page.recognizedTextIndex
+                    recognizedTextIndex: page.recognizedTextIndex,
+                    bookmarkLabel: page.bookmarkLabel,
+                    bookmarkColorHex: page.bookmarkColorHex,
+                    bookmarkedAt: page.bookmarkedAt
                 )
-            }
+            },
+            recallRecords: ActiveRecallStore.shared.allRecordsSnapshot()
         )
 
         let encoder = JSONEncoder()
@@ -293,7 +306,7 @@ public final class CloudBackupManager {
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         let folderName = "NoteApp-Backup-\(formatter.string(from: manifest.createdAt))"
 
-        let snapshotURL: URL = try await Task.detached(priority: .userInitiated) {
+        let (snapshotURL, snapshotSize): (URL, Int64) = try await Task.detached(priority: .userInitiated) {
             let accessed = targetRoot.startAccessingSecurityScopedResource()
             defer { if accessed { targetRoot.stopAccessingSecurityScopedResource() } }
 
@@ -310,13 +323,14 @@ public final class CloudBackupManager {
             let manifestURL = destSnapshotDir.appendingPathComponent("manifest.json", isDirectory: false)
             try manifestData.write(to: manifestURL, options: [.atomic])
 
-            // 2. Copy all binary PKDrawing, overlay JSON, PDFs, media, custom covers, templates & stickers
+            // 2. Copy all binary PKDrawing, overlay JSON, PDFs, media, custom covers, templates, stickers & study logs
             if fm.fileExists(atPath: sourceDataDir.path) {
                 let destDataDir = destSnapshotDir.appendingPathComponent("NoteAppData", isDirectory: true)
                 try fm.copyItem(at: sourceDataDir, to: destDataDir)
             }
 
-            return destSnapshotDir
+            let bytes = Self.directorySizeBytes(at: destSnapshotDir)
+            return (destSnapshotDir, bytes)
         }.value
 
         lastBackupDate = manifest.createdAt
@@ -330,7 +344,8 @@ public final class CloudBackupManager {
             displayName: folderName,
             createdAt: manifest.createdAt,
             notebookCount: manifest.notebooks.count,
-            pageCount: manifest.pages.count
+            pageCount: manifest.pages.count,
+            totalSizeBytes: snapshotSize
         )
     }
 
@@ -364,12 +379,50 @@ public final class CloudBackupManager {
                     displayName: dir.lastPathComponent,
                     createdAt: manifest.createdAt,
                     notebookCount: manifest.notebooks.count,
-                    pageCount: manifest.pages.count
+                    pageCount: manifest.pages.count,
+                    totalSizeBytes: Self.directorySizeBytes(at: dir)
                 )
             )
         }
 
         availableSnapshots = parsed.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    public func deleteSnapshot(_ snapshot: BackupSnapshotInfo) throws {
+        let root = resolveActiveBackupRootURL(requiresSecurityAccess: true) ?? fallbackLocalBackupRootURL()
+        let rootAccess = root.startAccessingSecurityScopedResource()
+        let snapAccess = snapshot.folderURL.startAccessingSecurityScopedResource()
+        defer {
+            if snapAccess { snapshot.folderURL.stopAccessingSecurityScopedResource() }
+            if rootAccess { root.stopAccessingSecurityScopedResource() }
+        }
+
+        if FileManager.default.fileExists(atPath: snapshot.folderURL.path) {
+            try FileManager.default.removeItem(at: snapshot.folderURL)
+        }
+        statusMessage = "已删除历史快照：\(snapshot.displayName)"
+        refreshSnapshotList()
+    }
+
+    private nonisolated static func directorySizeBytes(at url: URL) -> Int64 {
+        let fm = FileManager()
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true,
+                  let size = values.fileSize else {
+                continue
+            }
+            total += Int64(size)
+        }
+        return total
     }
 
     public func restoreFromSnapshot(_ snapshot: BackupSnapshotInfo, in context: ModelContext) async throws {
@@ -495,10 +548,23 @@ public final class CloudBackupManager {
             page.deletedAt = rec.deletedAt
             page.tagsCSV = rec.tagsCSV
             page.recognizedTextIndex = rec.recognizedTextIndex
+            page.bookmarkLabel = rec.bookmarkLabel ?? ""
+            page.bookmarkColorHex = rec.bookmarkColorHex ?? BookmarkColorPreset.amber.hex
+            page.bookmarkedAt = rec.bookmarkedAt
             context.insert(page)
         }
 
         try context.save()
+
+        // Evict stale bitmaps and reload sidecar stores from the freshly restored NoteAppData directory
+        NoteStorageManager.shared.clearAllMemoryCaches()
+        CustomTemplateManager.shared.reloadFromDisk()
+        StickerLibraryManager.shared.reloadFromDisk()
+        StudyFocusStore.shared.reloadFromDisk()
+        if let restoredRecall = manifest.recallRecords {
+            ActiveRecallStore.shared.replaceAllRecords(restoredRecall)
+        }
+
         statusMessage = "已成功恢复 \(manifest.notebooks.count) 本笔记本（共 \(manifest.pages.count) 页）"
     }
 }

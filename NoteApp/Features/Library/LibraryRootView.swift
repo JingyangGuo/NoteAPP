@@ -7,6 +7,8 @@ import UIKit
 public enum LibrarySection: Hashable, Sendable {
     case allDocuments
     case favorites
+    case bookmarks
+    case studyCenter
     case recents
     case trash
     case tag(String)
@@ -34,6 +36,9 @@ private enum LibrarySheet: Identifiable {
     case editNotebook(Notebook)
     case moveNotebook(Notebook)
     case editTags(Notebook)
+    case exportPDF(Notebook, PDFExportPageRange)
+    case globalSearch
+    case accountAuth
     case customTemplates
     case cloudBackup
     case createFolder(parent: NoteFolder?)
@@ -45,6 +50,9 @@ private enum LibrarySheet: Identifiable {
         case .editNotebook(let nb): return "editNotebook-\(nb.id.uuidString)"
         case .moveNotebook(let nb): return "moveNotebook-\(nb.id.uuidString)"
         case .editTags(let nb): return "editTags-\(nb.id.uuidString)"
+        case .exportPDF(let nb, let range): return "exportPDF-\(nb.id.uuidString)-\(range.rawValue)"
+        case .globalSearch: return "globalSearch"
+        case .accountAuth: return "accountAuth"
         case .customTemplates: return "customTemplates"
         case .cloudBackup: return "cloudBackup"
         case .createFolder(let parent): return "createFolder-\(parent?.id.uuidString ?? "root")"
@@ -53,18 +61,28 @@ private enum LibrarySheet: Identifiable {
     }
 }
 
+private struct GlobalBookmarkItem: Identifiable {
+    let notebook: Notebook
+    let page: NotePage
+    var id: UUID { page.id }
+}
+
 // MARK: - Library Root View
 
 /// GoodNotes-inspired multi-level iPadOS bookshelf with recursive folder sidebar,
 /// breadcrumb bar, live search, sorting, grid/list layout, and full disk-synchronized CRUD.
 public struct LibraryRootView: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.adaptiveMetrics) private var metrics
+    @Environment(\.openWindow) private var openWindow
 
     @Query(sort: \NoteFolder.sortOrder) private var allFolders: [NoteFolder]
     @Query(sort: \Notebook.updatedAt, order: .reverse) private var allNotebooks: [Notebook]
 
-    public let onOpenNotebook: (Notebook) -> Void
+    public let onOpenNotebook: (Notebook, NotePage?) -> Void
 
+    @State private var auth = AuthManager.shared
+    @State private var focusStore = StudyFocusStore.shared
     @State private var selectedSection: LibrarySection = .allDocuments
     @State private var searchText: String = ""
     @State private var sortOption: LibrarySortOption = .updatedDescending
@@ -73,10 +91,16 @@ public struct LibraryRootView: View {
     @State private var notebookPendingDelete: Notebook?
     @State private var folderPendingDelete: NoteFolder?
     @State private var storageSummaryText: String = ""
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
+
+    public init(onOpenNotebook: @escaping (Notebook, NotePage?) -> Void) {
+        self.onOpenNotebook = onOpenNotebook
+    }
 
     public init(onOpenNotebook: @escaping (Notebook) -> Void) {
-        self.onOpenNotebook = onOpenNotebook
+        self.onOpenNotebook = { notebook, _ in
+            onOpenNotebook(notebook)
+        }
     }
 
     // MARK: - Derived Collections
@@ -87,6 +111,30 @@ public struct LibraryRootView: View {
 
     private var activeNotebooks: [Notebook] {
         allNotebooks.filter { $0.deletedAt == nil }
+    }
+
+    private var allBookmarkedItems: [GlobalBookmarkItem] {
+        var result: [GlobalBookmarkItem] = []
+        for nb in activeNotebooks {
+            for page in nb.sortedPages where page.isBookmarked {
+                result.append(GlobalBookmarkItem(notebook: nb, page: page))
+            }
+        }
+        return result.sorted { lhs, rhs in
+            let ld = lhs.page.bookmarkedAt ?? lhs.page.updatedAt
+            let rd = rhs.page.bookmarkedAt ?? rhs.page.updatedAt
+            return ld > rd
+        }
+    }
+
+    private var filteredGlobalBookmarks: [GlobalBookmarkItem] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return allBookmarkedItems }
+        return allBookmarkedItems.filter { item in
+            item.notebook.title.localizedCaseInsensitiveContains(query)
+                || item.page.resolvedBookmarkTitle.localizedCaseInsensitiveContains(query)
+                || item.page.displayTitle.localizedCaseInsensitiveContains(query)
+        }
     }
 
     private var trashBadgeCount: Int {
@@ -139,7 +187,7 @@ public struct LibraryRootView: View {
             } else {
                 base = []
             }
-        case .favorites, .recents, .trash, .tag:
+        case .favorites, .bookmarks, .studyCenter, .recents, .trash, .tag:
             base = []
         }
 
@@ -159,6 +207,8 @@ public struct LibraryRootView: View {
                 : activeNotebooks
         case .favorites:
             base = activeNotebooks.filter(\.isFavorite)
+        case .bookmarks, .studyCenter:
+            base = []
         case .recents:
             base = activeNotebooks.sorted { $0.lastOpenedAt > $1.lastOpenedAt }
         case .trash:
@@ -207,6 +257,8 @@ public struct LibraryRootView: View {
         switch selectedSection {
         case .allDocuments: return "全部文档"
         case .favorites: return "星标收藏"
+        case .bookmarks: return "全部书签"
+        case .studyCenter: return "学习与专注"
         case .recents: return "最近打开"
         case .trash: return "最近删除"
         case .tag(let tagName): return "#\(tagName)"
@@ -236,6 +288,9 @@ public struct LibraryRootView: View {
                 .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索笔记本、文件夹或页面标题")
                 .toolbar {
                     ToolbarItemGroup(placement: .primaryAction) {
+                        globalSearchButton
+                        quickNoteButton
+                        accountButton
                         layoutToggleButton
                         sortMenu
                         createActionMenu
@@ -265,6 +320,14 @@ public struct LibraryRootView: View {
                     notebook.updatedAt = Date()
                     try? modelContext.save()
                 }
+            case .exportPDF(let notebook, let initialRange):
+                PDFExportSheet(notebook: notebook, currentPage: nil, initialPageRange: initialRange)
+            case .globalSearch:
+                GlobalSearchSheet(notebooks: activeNotebooks) { matchedNotebook, matchedPage in
+                    openNotebook(matchedNotebook, page: matchedPage)
+                }
+            case .accountAuth:
+                AccountAuthSheet()
             case .customTemplates:
                 CustomTemplatesSheet()
             case .cloudBackup:
@@ -311,6 +374,15 @@ public struct LibraryRootView: View {
             NoteDataContainer.seedInitialNotebookIfNeeded(in: modelContext)
             refreshStorageSize()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .noteAppCreateQuickNote)) { _ in
+            createAndOpenQuickNote()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .noteAppCreateFolder)) { _ in
+            activeSheet = .createFolder(parent: currentFolder)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .noteAppOpenGlobalSearch)) { _ in
+            activeSheet = .globalSearch
+        }
     }
 
     // MARK: - Sidebar
@@ -331,6 +403,20 @@ public struct LibraryRootView: View {
                     tint: .orange,
                     badge: activeNotebooks.filter(\.isFavorite).count,
                     section: .favorites
+                )
+                sidebarSmartRow(
+                    title: "全部书签",
+                    symbol: "bookmark.fill",
+                    tint: .pink,
+                    badge: allBookmarkedItems.count,
+                    section: .bookmarks
+                )
+                sidebarSmartRow(
+                    title: focusStore.isTimerRunning ? "学习与专注 · \(focusStore.formattedRemainingTime)" : "学习与专注",
+                    symbol: "timer",
+                    tint: .purple,
+                    badge: focusStore.todayFocusMinutes(),
+                    section: .studyCenter
                 )
                 sidebarSmartRow(
                     title: "最近打开",
@@ -397,13 +483,49 @@ public struct LibraryRootView: View {
                 HStack {
                     Text("文件夹")
                     Spacer()
-                    Text("\(allFolders.count)")
+                    Text("\(activeFolders.count)")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
             }
 
-            Section("模板与备份") {
+            Section("账号、模板与备份") {
+                Button {
+                    activeSheet = .accountAuth
+                } label: {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            Circle()
+                                .fill(
+                                    auth.isSignedIn
+                                        ? Color(hex: auth.currentUser?.membershipTier.badgeColorHex ?? "#2563EB")
+                                        : Color.accentColor.opacity(0.16)
+                                )
+                                .frame(width: 28, height: 28)
+                            if let user = auth.currentUser, auth.isSignedIn {
+                                Text(user.initials)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.white)
+                            } else {
+                                Image(systemName: "person.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(auth.currentUser?.nickname ?? "登录 / 注册账号")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(auth.currentUser?.membershipTier.displayName ?? "云同步与会员免广告预留接口")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
                 Button {
                     activeSheet = .customTemplates
                 } label: {
@@ -493,6 +615,12 @@ public struct LibraryRootView: View {
                 TrashBinView {
                     refreshStorageSize()
                 }
+            } else if selectedSection == .bookmarks {
+                globalBookmarksShelfView
+            } else if selectedSection == .studyCenter {
+                StudyDashboardView(notebooks: activeNotebooks) { selectedNb, targetPage in
+                    openNotebook(selectedNb, page: targetPage)
+                }
             } else {
                 if let folder = currentFolder {
                     breadcrumbBar(for: folder)
@@ -503,18 +631,131 @@ public struct LibraryRootView: View {
                     emptyShelfPlaceholder
                 } else {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 26) {
+                        VStack(alignment: .leading, spacing: metrics.tier == .compact ? 18 : 26) {
                             if !visibleFolders.isEmpty {
                                 foldersSectionView
                             }
                             notebooksSectionView
                         }
-                        .padding(24)
+                        .padding(metrics.libraryGridPadding)
                     }
                     .background(Color(uiColor: .systemGroupedBackground))
                 }
             }
+
+            // Reserved adaptive bottom Ad SDK banner slot (0pt height unless enabled or previewed)
+            AdBannerSlotView(placement: .libraryBottomBanner) {
+                activeSheet = .accountAuth
+            }
         }
+    }
+
+    private var globalBookmarksShelfView: some View {
+        Group {
+            if filteredGlobalBookmarks.isEmpty {
+                ContentUnavailableView {
+                    Label(
+                        allBookmarkedItems.isEmpty ? "还没有添加页面书签" : "未找到匹配的书签",
+                        systemImage: "bookmark"
+                    )
+                } description: {
+                    Text("在任意笔记本中点击顶部书签图标，即可把重点页汇总到这里，点击直达对应页面，并支持一键导出书签 PDF。")
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(uiColor: .systemGroupedBackground))
+            } else {
+                ScrollView {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: max(250, metrics.folderCardMinimumWidth + 80), maximum: 420), spacing: 14)],
+                        spacing: 14
+                    ) {
+                        ForEach(filteredGlobalBookmarks) { item in
+                            globalBookmarkCard(item)
+                        }
+                    }
+                    .padding(metrics.libraryGridPadding)
+                }
+                .background(Color(uiColor: .systemGroupedBackground))
+            }
+        }
+    }
+
+    private func globalBookmarkCard(_ item: GlobalBookmarkItem) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                openNotebook(item.notebook, page: item.page)
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color(hex: item.page.effectiveBookmarkColorHex).opacity(0.16))
+                            .frame(width: 44, height: 52)
+                        Image(systemName: "bookmark.fill")
+                            .font(.title3)
+                            .foregroundStyle(Color(hex: item.page.effectiveBookmarkColorHex))
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.page.resolvedBookmarkTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        HStack(spacing: 6) {
+                            Text("《\(item.notebook.title)》")
+                                .lineLimit(1)
+                            Text("· 第 \(item.page.pageIndex + 1) 页")
+                                .monospacedDigit()
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                        if let ts = item.page.bookmarkedAt {
+                            Text(ts.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                Button {
+                    openNotebook(item.notebook, page: item.page)
+                } label: {
+                    Label("直达该书签页", systemImage: "arrow.right.circle")
+                }
+                Button {
+                    activeSheet = .exportPDF(item.notebook, .bookmarkedOnly)
+                } label: {
+                    Label("导出该笔记本全部书签为 PDF", systemImage: "doc.richtext")
+                }
+                Divider()
+                Button(role: .destructive) {
+                    item.page.isBookmarked = false
+                    item.page.bookmarkedAt = nil
+                    item.page.updatedAt = Date()
+                    try? modelContext.save()
+                } label: {
+                    Label("取消此书签", systemImage: "bookmark.slash")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .padding(6)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                .shadow(color: Color.black.opacity(0.05), radius: 5, x: 0, y: 2)
+        )
     }
 
     private func breadcrumbBar(for folder: NoteFolder) -> some View {
@@ -569,7 +810,10 @@ public struct LibraryRootView: View {
                 .foregroundStyle(.secondary)
 
             if layoutMode == .grid {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 220), spacing: 18)], spacing: 18) {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: metrics.folderCardMinimumWidth, maximum: metrics.folderCardMinimumWidth + 46), spacing: 16)],
+                    spacing: 16
+                ) {
                     ForEach(visibleFolders) { folder in
                         folderGridCard(folder)
                     }
@@ -595,7 +839,18 @@ public struct LibraryRootView: View {
             }
 
             if layoutMode == .grid {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 168, maximum: 210), spacing: 22)], spacing: 26) {
+                LazyVGrid(
+                    columns: [
+                        GridItem(
+                            .adaptive(
+                                minimum: metrics.notebookCardMinimumWidth,
+                                maximum: metrics.notebookCardMaximumWidth
+                            ),
+                            spacing: metrics.tier == .compact ? 14 : 20
+                        )
+                    ],
+                    spacing: metrics.tier == .compact ? 18 : 24
+                ) {
                     if searchText.isEmpty && (selectedSection == .allDocuments || currentFolder != nil) {
                         newNotebookTileCard
                     }
@@ -670,7 +925,7 @@ public struct LibraryRootView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text("\(folder.totalNotebookCount) 本笔记 · \(folder.subfolders.count) 子目录")
+                    Text("\(folder.totalNotebookCount) 本笔记 · \(folder.sortedSubfolders.count) 子目录")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -858,6 +1113,45 @@ public struct LibraryRootView: View {
 
     // MARK: - Toolbar Controls
 
+    private var globalSearchButton: some View {
+        Button {
+            activeSheet = .globalSearch
+        } label: {
+            Label("全局全文搜索", systemImage: "doc.text.magnifyingglass")
+        }
+        .help("跨本搜索 PDF、手写 OCR、富文本与书签 (⇧⌘F)")
+    }
+
+    private var quickNoteButton: some View {
+        Button {
+            createAndOpenQuickNote()
+        } label: {
+            Label("快速笔记", systemImage: "square.and.pencil")
+        }
+        .help("一键创建并打开空白速记本 (⌘N)")
+    }
+
+    private var accountButton: some View {
+        Button {
+            activeSheet = .accountAuth
+        } label: {
+            if let user = auth.currentUser, auth.isSignedIn {
+                HStack(spacing: 5) {
+                    Image(systemName: "person.crop.circle.fill")
+                        .foregroundStyle(Color(hex: user.membershipTier.badgeColorHex))
+                    if metrics.tier != .compact {
+                        Text(user.nickname)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                }
+            } else {
+                Label("账号", systemImage: "person.crop.circle")
+            }
+        }
+        .help("登录 / 注册账号与会员中心")
+    }
+
     private var layoutToggleButton: some View {
         Button {
             withAnimation(.easeInOut(duration: 0.2)) {
@@ -884,14 +1178,19 @@ public struct LibraryRootView: View {
     private var createActionMenu: some View {
         Menu {
             Button {
+                createAndOpenQuickNote()
+            } label: {
+                Label("一键快速笔记 (⌘N)", systemImage: "square.and.pencil")
+            }
+            Button {
                 activeSheet = .createNotebook(folder: currentFolder)
             } label: {
-                Label("新建笔记本", systemImage: "book.closed.fill")
+                Label("新建笔记本（自定义封面）", systemImage: "book.closed.fill")
             }
             Button {
                 activeSheet = .createFolder(parent: currentFolder)
             } label: {
-                Label("新建文件夹", systemImage: "folder.badge.plus")
+                Label("新建文件夹 (⇧⌘N)", systemImage: "folder.badge.plus")
             }
         } label: {
             Label("新建", systemImage: "plus.circle.fill")
@@ -906,6 +1205,20 @@ public struct LibraryRootView: View {
             openNotebook(notebook)
         } label: {
             Label("打开笔记", systemImage: "pencil.and.scribble")
+        }
+
+        Button {
+            notebook.lastOpenedAt = Date()
+            try? modelContext.save()
+            openWindow(id: "notebook-window", value: notebook.id)
+        } label: {
+            Label("在新窗口中打开（双开 / Duo 分屏）", systemImage: "macwindow.badge.plus")
+        }
+
+        Button {
+            activeSheet = .exportPDF(notebook, .allPages)
+        } label: {
+            Label("导出笔记本为 PDF", systemImage: "square.and.arrow.up")
         }
 
         Button {
@@ -980,10 +1293,57 @@ public struct LibraryRootView: View {
 
     // MARK: - Actions & Disk Synchronization
 
-    private func openNotebook(_ notebook: Notebook) {
+    private func openNotebook(_ notebook: Notebook, page: NotePage? = nil) {
         notebook.lastOpenedAt = Date()
+        if let page {
+            notebook.lastOpenedPageIndex = page.pageIndex
+        }
         try? modelContext.save()
-        onOpenNotebook(notebook)
+        onOpenNotebook(notebook, page)
+    }
+
+    /// Creates a ready-to-write dated Quick Note immediately with zero modal friction (1-tap or `⌘N`).
+    private func createAndOpenQuickNote() {
+        let now = Date()
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm"
+        let title = "快速笔记 \(formatter.string(from: now))"
+
+        let quickNotebook = Notebook(
+            title: title,
+            coverStyle: .minimal,
+            coverColorHex: "#394867",
+            coverAccentColorHex: "#212A3E",
+            coverSubtitle: "闪念速记",
+            coverBadgeSymbol: "bolt.fill",
+            defaultPaperTemplate: .ruled,
+            defaultPaperColor: .warmCream,
+            defaultPageSize: .a4Portrait,
+            folder: currentFolder,
+            isFavorite: false,
+            createdAt: now,
+            updatedAt: now
+        )
+        modelContext.insert(quickNotebook)
+
+        let firstPage = NotePage(
+            pageIndex: 0,
+            title: "",
+            isBookmarked: false,
+            paperTemplate: .ruled,
+            paperColor: .warmCream,
+            size: PageSizePreset.a4Portrait.size,
+            notebook: quickNotebook,
+            createdAt: now,
+            updatedAt: now
+        )
+        modelContext.insert(firstPage)
+        try? modelContext.save()
+
+        PageThumbnailGenerator.generateAndSaveThumbnail(for: firstPage)
+        HapticFeedbackEngine.shared.toolSelected()
+        refreshStorageSize()
+        openNotebook(quickNotebook, page: firstPage)
     }
 
     private func duplicateNotebook(_ source: Notebook) {
@@ -1008,6 +1368,7 @@ public struct LibraryRootView: View {
             createdAt: now,
             updatedAt: now
         )
+        clone.tagsCSV = source.tagsCSV
         modelContext.insert(clone)
 
         // Clone custom cover image if present
@@ -1045,6 +1406,12 @@ public struct LibraryRootView: View {
                 createdAt: now,
                 updatedAt: now
             )
+            newPage.customTemplateID = page.customTemplateID
+            newPage.tagsCSV = page.tagsCSV
+            newPage.recognizedTextIndex = page.recognizedTextIndex
+            newPage.bookmarkLabel = page.bookmarkLabel
+            newPage.bookmarkColorHex = page.bookmarkColorHex
+            newPage.bookmarkedAt = page.bookmarkedAt
             modelContext.insert(newPage)
 
             let srcPageDir = NoteStorageManager.shared.pageDirectory(pageID: page.id, in: source.id)
@@ -1104,7 +1471,7 @@ private struct SidebarFolderTreeRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
-                if !folder.subfolders.isEmpty {
+                if !folder.sortedSubfolders.isEmpty {
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
                             isExpanded.toggle()
@@ -1197,6 +1564,7 @@ private struct SidebarFolderTreeRow: View {
 private struct MoveNotebookFolderSheet: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.adaptiveMetrics) private var metrics
 
     let notebook: Notebook
     let allFolders: [NoteFolder]
@@ -1265,6 +1633,9 @@ private struct MoveNotebookFolderSheet: View {
                 }
             }
         }
-        .frame(minWidth: 420, minHeight: 420)
+        .frame(
+            minWidth: metrics.safeSheetMinWidth(ideal: 420),
+            minHeight: metrics.safeSheetMinHeight(ideal: 420)
+        )
     }
 }

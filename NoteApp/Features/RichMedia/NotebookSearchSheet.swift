@@ -67,7 +67,7 @@ public struct NotebookSearchSheet: View {
                 }
             }
         }
-        .frame(minWidth: 560, minHeight: 500)
+        .adaptiveSheetFrame(idealWidth: 560, idealHeight: 500)
     }
 
     // MARK: - Tab 1: Full-Text Search (PDF + RichText + Handwriting OCR + Tags)

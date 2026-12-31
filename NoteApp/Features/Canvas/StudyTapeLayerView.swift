@@ -11,7 +11,10 @@ public final class StudyTapeStripView: UIView {
 
     public init(tape: StudyTapeItem) {
         self.tape = tape
-        super.init(frame: tape.boundingRect)
+        let rect = tape.boundingRect
+        super.init(frame: .zero)
+        bounds = CGRect(origin: .zero, size: rect.size)
+        center = CGPoint(x: rect.midX, y: rect.midY)
         isOpaque = false
         backgroundColor = .clear
         isUserInteractionEnabled = false
@@ -34,7 +37,10 @@ public final class StudyTapeStripView: UIView {
         tape = newTape
 
         if geometryChanged {
-            frame = newTape.boundingRect
+            // Update bounds + center (never .frame) so an in-flight spring scale transform never corrupts geometry.
+            let newRect = newTape.boundingRect
+            bounds = CGRect(origin: .zero, size: newRect.size)
+            center = CGPoint(x: newRect.midX, y: newRect.midY)
             setNeedsDisplay()
         }
 
@@ -73,10 +79,11 @@ public final class StudyTapeStripView: UIView {
     public override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext(), !tape.points.isEmpty else { return }
 
-        // Translate into local view coordinates; opacity is driven by UIView.alpha for smooth animation.
+        // Translate using logical boundingRect.origin (not transformed frame.origin) so animated reveal scales never jump.
         var opaqueCopy = tape
         opaqueCopy.isRevealed = false
-        opaqueCopy.translate(dx: -Double(frame.origin.x), dy: -Double(frame.origin.y))
+        let origin = tape.boundingRect.origin
+        opaqueCopy.translate(dx: -Double(origin.x), dy: -Double(origin.y))
 
         context.saveGState()
         PageThumbnailGenerator.drawStudyTape(opaqueCopy, in: context)

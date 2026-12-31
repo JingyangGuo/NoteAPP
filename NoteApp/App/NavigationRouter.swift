@@ -83,8 +83,9 @@ public final class NavigationRouter {
             }
         )
 
-        guard let targetNotebook = (try? context.fetch(descriptor))?.first else {
-            showToast("目标笔记本不存在或已被删除")
+        guard let targetNotebook = (try? context.fetch(descriptor))?.first,
+              targetNotebook.deletedAt == nil else {
+            showToast("目标笔记本不存在或已移入回收站")
             return
         }
 
@@ -114,8 +115,9 @@ public final class NavigationRouter {
             }
         )
 
-        guard let targetNotebook = (try? context.fetch(descriptor))?.first else {
-            showToast("原笔记本已不存在")
+        guard let targetNotebook = (try? context.fetch(descriptor))?.first,
+              targetNotebook.deletedAt == nil else {
+            showToast("原笔记本已不存在或已移入回收站")
             return
         }
 

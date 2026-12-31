@@ -79,20 +79,26 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
         case left, right, top, bottom
     }
 
+    private enum MoveBaseline {
+        case center(CGPoint, size: CGSize)
+        case tapePoints([TapeControlPoint], initialBounds: CGRect)
+    }
+
     private enum ActiveDragKind {
         case none
-        case moveElement(id: UUID, lastPoint: CGPoint)
+        case moveElement(id: UUID, startPoint: CGPoint, baseline: MoveBaseline)
         case resizeCorner(id: UUID, cornerIndex: Int, lastPoint: CGPoint)
         case resizeEdge(id: UUID, edge: ResizeEdge, lastPoint: CGPoint)
         case rotateKnob(id: UUID, center: CGPoint, lastAngle: CGFloat)
     }
 
     private var activeDrag: ActiveDragKind = .none
-    private var snappedCenterX = false
-    private var snappedCenterY = false
+    private var activeSnapGuideX: CGFloat?
+    private var activeSnapGuideY: CGFloat?
     private var lastRotationSnapQuadrant: Int?
     private var activePinchElementID: UUID?
     private var activeRotateElementID: UUID?
+    private var currentZoomScale: CGFloat = 1.0
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
@@ -181,8 +187,19 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
     }
 
     public func updateRenderScale(forZoomScale zoomScale: CGFloat) {
+        updateZoomScaleForChrome(zoomScale)
         for view in tapeViews.values {
             view.updateRenderScale(forZoomScale: zoomScale)
+        }
+    }
+
+    /// Keeps the floating selection action bar ergonomically sized via inverse zoom clamping across 0.4x - 5.0x zoom.
+    public func updateZoomScaleForChrome(_ zoomScale: CGFloat) {
+        let clamped = max(0.35, min(6.0, zoomScale))
+        guard abs(currentZoomScale - clamped) > 0.01 else { return }
+        currentZoomScale = clamped
+        if !floatingToolbar.isHidden && !selectionChromeView.isHidden {
+            positionFloatingToolbar()
         }
     }
 
@@ -237,26 +254,27 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
             }
         }
 
-        // 3. Image Cards
+        // 3. Image Cards (cached mediaKey + cropRect avoids CGImage cropping at 120Hz during drag/rotate)
         let imageIDs = Set(overlayState.imageElements.map(\.id))
         for (id, view) in imageViews where !imageIDs.contains(id) {
             view.removeFromSuperview()
             imageViews.removeValue(forKey: id)
         }
         for item in overlayState.imageElements {
-            let loadedImage: UIImage? = {
-                guard let pageID, let notebookID else { return nil }
+            let mediaKey = "\(notebookID?.uuidString ?? "")/\(pageID?.uuidString ?? "")/\(item.mediaFileName)"
+            let imageLoader: () -> UIImage? = { [weak self] in
+                guard let self, let pageID = self.pageID, let notebookID = self.notebookID else { return nil }
                 return NoteStorageManager.shared.loadImage(
                     fileName: item.mediaFileName,
                     for: pageID,
                     in: notebookID
                 )
-            }()
+            }
             if let existing = imageViews[item.id] {
-                existing.configure(with: item, sourceImage: loadedImage)
+                existing.configure(with: item, mediaKey: mediaKey, imageProvider: imageLoader)
             } else {
                 let view = ImageOverlayCardView()
-                view.configure(with: item, sourceImage: loadedImage)
+                view.configure(with: item, mediaKey: mediaKey, imageProvider: imageLoader)
                 addSubview(view)
                 imageViews[item.id] = view
             }
@@ -432,15 +450,31 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
         selectionChromeView.isHidden = false
         floatingToolbar.configure(for: kind, isLocked: isLocked, isTapeRevealed: isTapeRevealed)
         floatingToolbar.isHidden = false
+        positionFloatingToolbar()
+    }
 
+    private func positionFloatingToolbar() {
         let barSize = floatingToolbar.intrinsicContentSize
+        let invScale = max(0.32, min(1.85, 1.0 / max(0.4, currentZoomScale)))
+        let visualW = barSize.width * invScale
+        let visualH = barSize.height * invScale
         let boxFrame = selectionChromeView.frame
-        let preferredY = (boxFrame.minY - barSize.height - 16 >= 12)
-            ? (boxFrame.minY - barSize.height - 16)
-            : min(bounds.height - barSize.height - 12, boxFrame.maxY + 14)
-        let clampedX = max(12, min(bounds.width - barSize.width - 12, boxFrame.midX - barSize.width / 2))
+        let gap: CGFloat = 16 * invScale
+        let margin: CGFloat = 10
 
-        floatingToolbar.frame = CGRect(x: clampedX, y: max(12, preferredY), width: barSize.width, height: barSize.height)
+        let preferredTopY = boxFrame.minY - visualH - gap
+        let topY: CGFloat
+        if preferredTopY >= margin {
+            topY = preferredTopY
+        } else {
+            topY = min(max(margin, bounds.height - visualH - margin), boxFrame.maxY + 14 * invScale)
+        }
+        let clampedMinX = max(margin, min(max(margin, bounds.width - visualW - margin), boxFrame.midX - visualW * 0.5))
+
+        floatingToolbar.transform = .identity
+        floatingToolbar.bounds = CGRect(origin: .zero, size: barSize)
+        floatingToolbar.center = CGPoint(x: clampedMinX + visualW * 0.5, y: max(margin, topY) + visualH * 0.5)
+        floatingToolbar.transform = CGAffineTransform(scaleX: invScale, y: invScale)
     }
 
     private func handleFloatingToolbarAction(_ action: OverlaySelectionActionBar.Action) {
@@ -599,8 +633,8 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
 
         switch recognizer.state {
         case .began:
-            snappedCenterX = false
-            snappedCenterY = false
+            activeSnapGuideX = nil
+            activeSnapGuideY = nil
             lastRotationSnapQuadrant = nil
 
             // Check handles on currently selected element first
@@ -636,11 +670,11 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
                 if selectedElementID != hit.id {
                     delegate?.overlayView(self, didSelectElementID: hit.id)
                 }
-                guard !isElementLocked(hit.id) else {
+                guard !isElementLocked(hit.id), let baseline = captureMoveBaseline(for: hit.id) else {
                     activeDrag = .none
                     return
                 }
-                activeDrag = .moveElement(id: hit.id, lastPoint: point)
+                activeDrag = .moveElement(id: hit.id, startPoint: point, baseline: baseline)
                 delegate?.overlayViewDidBeginContinuousTransform(self)
             } else {
                 activeDrag = .none
@@ -651,11 +685,16 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
             case .none:
                 break
 
-            case .moveElement(let id, let lastPoint):
-                let dx = point.x - lastPoint.x
-                let dy = point.y - lastPoint.y
-                activeDrag = .moveElement(id: id, lastPoint: point)
-                translateElement(id: id, dx: dx, dy: dy, anchorLocation: point)
+            case .moveElement(let id, let startPoint, let baseline):
+                let totalDX = point.x - startPoint.x
+                let totalDY = point.y - startPoint.y
+                translateElement(
+                    id: id,
+                    totalDX: totalDX,
+                    totalDY: totalDY,
+                    baseline: baseline,
+                    anchorLocation: point
+                )
 
             case .resizeCorner(let id, let cornerIndex, let lastPoint):
                 let dx = point.x - lastPoint.x
@@ -753,76 +792,154 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    // MARK: - Live Transform Mutations + Magnetic Alignment Guides
+    // MARK: - Live Transform Mutations + Smart Sibling & Page-Center Alignment Guides
 
-    private func translateElement(id: UUID, dx: CGFloat, dy: CGFloat, anchorLocation: CGPoint) {
-        let pageMidX = bounds.midX
-        let pageMidY = bounds.midY
-        let snapTolerance: CGFloat = 7.0
+    private func captureMoveBaseline(for id: UUID) -> MoveBaseline? {
+        if let tape = overlayState.tapes.first(where: { $0.id == id }) {
+            return .tapePoints(tape.points, initialBounds: tape.boundingRect)
+        }
+        if let item = overlayState.textElements.first(where: { $0.id == id }) {
+            let f = item.transform.unrotatedFrame
+            return .center(item.transform.center.cgPoint, size: f.size)
+        }
+        if let item = overlayState.imageElements.first(where: { $0.id == id }) {
+            let f = item.transform.unrotatedFrame
+            return .center(item.transform.center.cgPoint, size: f.size)
+        }
+        if let item = overlayState.audioElements.first(where: { $0.id == id }) {
+            let f = item.transform.unrotatedFrame
+            return .center(item.transform.center.cgPoint, size: f.size)
+        }
+        return nil
+    }
 
-        var showGuideX = false
-        var showGuideY = false
+    private func collectAlignmentCandidates(excluding id: UUID) -> (xs: [CGFloat], ys: [CGFloat]) {
+        var xs: [CGFloat] = [bounds.midX]
+        var ys: [CGFloat] = [bounds.midY]
 
-        delegate?.overlayView(self) { state in
-            if let idx = state.tapes.firstIndex(where: { $0.id == id }) {
-                state.tapes[idx].translate(dx: Double(dx), dy: Double(dy))
-                let mid = CGPoint(x: state.tapes[idx].boundingRect.midX, y: state.tapes[idx].boundingRect.midY)
-                if abs(mid.x - pageMidX) < snapTolerance { showGuideX = true }
-                if abs(mid.y - pageMidY) < snapTolerance { showGuideY = true }
-            } else if let idx = state.textElements.firstIndex(where: { $0.id == id }) {
-                state.textElements[idx].transform.center.x += Double(dx)
-                state.textElements[idx].transform.center.y += Double(dy)
-                if abs(CGFloat(state.textElements[idx].transform.center.x) - pageMidX) < snapTolerance {
-                    state.textElements[idx].transform.center.x = Double(pageMidX)
-                    showGuideX = true
-                }
-                if abs(CGFloat(state.textElements[idx].transform.center.y) - pageMidY) < snapTolerance {
-                    state.textElements[idx].transform.center.y = Double(pageMidY)
-                    showGuideY = true
-                }
-            } else if let idx = state.imageElements.firstIndex(where: { $0.id == id }) {
-                state.imageElements[idx].transform.center.x += Double(dx)
-                state.imageElements[idx].transform.center.y += Double(dy)
-                if abs(CGFloat(state.imageElements[idx].transform.center.x) - pageMidX) < snapTolerance {
-                    state.imageElements[idx].transform.center.x = Double(pageMidX)
-                    showGuideX = true
-                }
-                if abs(CGFloat(state.imageElements[idx].transform.center.y) - pageMidY) < snapTolerance {
-                    state.imageElements[idx].transform.center.y = Double(pageMidY)
-                    showGuideY = true
-                }
-            } else if let idx = state.audioElements.firstIndex(where: { $0.id == id }) {
-                state.audioElements[idx].transform.center.x += Double(dx)
-                state.audioElements[idx].transform.center.y += Double(dy)
-                if abs(CGFloat(state.audioElements[idx].transform.center.x) - pageMidX) < snapTolerance {
-                    state.audioElements[idx].transform.center.x = Double(pageMidX)
-                    showGuideX = true
-                }
-                if abs(CGFloat(state.audioElements[idx].transform.center.y) - pageMidY) < snapTolerance {
-                    state.audioElements[idx].transform.center.y = Double(pageMidY)
-                    showGuideY = true
+        func appendRect(_ r: CGRect) {
+            xs.append(r.minX)
+            xs.append(r.midX)
+            xs.append(r.maxX)
+            ys.append(r.minY)
+            ys.append(r.midY)
+            ys.append(r.maxY)
+        }
+
+        for item in overlayState.tapes where item.id != id {
+            appendRect(item.boundingRect)
+        }
+        for item in overlayState.textElements where item.id != id {
+            appendRect(item.transform.unrotatedFrame)
+        }
+        for item in overlayState.imageElements where item.id != id {
+            appendRect(item.transform.unrotatedFrame)
+        }
+        for item in overlayState.audioElements where item.id != id {
+            appendRect(item.transform.unrotatedFrame)
+        }
+        return (xs, ys)
+    }
+
+    private func translateElement(
+        id: UUID,
+        totalDX: CGFloat,
+        totalDY: CGFloat,
+        baseline: MoveBaseline,
+        anchorLocation: CGPoint
+    ) {
+        let snapTolerance: CGFloat = 6.5
+        let candidates = collectAlignmentCandidates(excluding: id)
+
+        let tentativeRect: CGRect
+        switch baseline {
+        case .center(let originCenter, let size):
+            let cx = originCenter.x + totalDX
+            let cy = originCenter.y + totalDY
+            tentativeRect = CGRect(x: cx - size.width * 0.5, y: cy - size.height * 0.5, width: size.width, height: size.height)
+        case .tapePoints(_, let initialBounds):
+            tentativeRect = initialBounds.offsetBy(dx: totalDX, dy: totalDY)
+        }
+
+        var bestSnapDX: CGFloat = 0
+        var matchedGuideX: CGFloat?
+        var minDistX = snapTolerance
+        for edgeX in [tentativeRect.midX, tentativeRect.minX, tentativeRect.maxX] {
+            for targetX in candidates.xs {
+                let dist = abs(targetX - edgeX)
+                if dist < minDistX {
+                    minDistX = dist
+                    bestSnapDX = targetX - edgeX
+                    matchedGuideX = targetX
                 }
             }
         }
 
-        if (showGuideX && !snappedCenterX) || (showGuideY && !snappedCenterY) {
+        var bestSnapDY: CGFloat = 0
+        var matchedGuideY: CGFloat?
+        var minDistY = snapTolerance
+        for edgeY in [tentativeRect.midY, tentativeRect.minY, tentativeRect.maxY] {
+            for targetY in candidates.ys {
+                let dist = abs(targetY - edgeY)
+                if dist < minDistY {
+                    minDistY = dist
+                    bestSnapDY = targetY - edgeY
+                    matchedGuideY = targetY
+                }
+            }
+        }
+
+        let appliedDX = totalDX + bestSnapDX
+        let appliedDY = totalDY + bestSnapDY
+
+        delegate?.overlayView(self) { state in
+            switch baseline {
+            case .tapePoints(let initialPoints, _):
+                if let idx = state.tapes.firstIndex(where: { $0.id == id }) {
+                    var moved = initialPoints
+                    for pIdx in moved.indices {
+                        moved[pIdx].x += Double(appliedDX)
+                        moved[pIdx].y += Double(appliedDY)
+                    }
+                    state.tapes[idx].points = moved
+                }
+            case .center(let originCenter, _):
+                let finalX = Double(originCenter.x + appliedDX)
+                let finalY = Double(originCenter.y + appliedDY)
+                if let idx = state.textElements.firstIndex(where: { $0.id == id }) {
+                    state.textElements[idx].transform.center.x = finalX
+                    state.textElements[idx].transform.center.y = finalY
+                } else if let idx = state.imageElements.firstIndex(where: { $0.id == id }) {
+                    state.imageElements[idx].transform.center.x = finalX
+                    state.imageElements[idx].transform.center.y = finalY
+                } else if let idx = state.audioElements.firstIndex(where: { $0.id == id }) {
+                    state.audioElements[idx].transform.center.x = finalX
+                    state.audioElements[idx].transform.center.y = finalY
+                }
+            }
+        }
+
+        let didAcquireSnapX = (matchedGuideX != nil && (activeSnapGuideX == nil || abs((activeSnapGuideX ?? 0) - (matchedGuideX ?? 0)) > 0.5))
+        let didAcquireSnapY = (matchedGuideY != nil && (activeSnapGuideY == nil || abs((activeSnapGuideY ?? 0) - (matchedGuideY ?? 0)) > 0.5))
+        if didAcquireSnapX || didAcquireSnapY {
             HapticFeedbackEngine.shared.alignmentSnap(at: anchorLocation)
         }
-        snappedCenterX = showGuideX
-        snappedCenterY = showGuideY
-        drawSnapGuides(verticalCenter: showGuideX, horizontalCenter: showGuideY)
+        activeSnapGuideX = matchedGuideX
+        activeSnapGuideY = matchedGuideY
+        drawSnapGuides(verticalX: matchedGuideX, horizontalY: matchedGuideY)
     }
 
     /// Independently resizes a rotated Rich Text box from any of its 4 corners while keeping the opposite corner anchored.
     private func resizeRichTextBox(id: UUID, cornerIndex: Int, worldDelta: CGPoint) {
         delegate?.overlayView(self) { state in
             guard let idx = state.textElements.firstIndex(where: { $0.id == id }) else { return }
+            let scale = max(0.05, CGFloat(state.textElements[idx].transform.scale))
             let rot = CGFloat(state.textElements[idx].transform.rotationRadians)
             let cosR = cos(-rot)
             let sinR = sin(-rot)
             // Project world delta into box's local unrotated axes
-            let localDX = worldDelta.x * cosR - worldDelta.y * sinR
-            let localDY = worldDelta.x * sinR + worldDelta.y * cosR
+            let localDX = (worldDelta.x * cosR - worldDelta.y * sinR) / scale
+            let localDY = (worldDelta.x * sinR + worldDelta.y * cosR) / scale
 
             // Corner indices: 0=TL, 1=TR, 2=BR, 3=BL
             let signX: CGFloat = (cornerIndex == 1 || cornerIndex == 2) ? 1.0 : -1.0
@@ -832,12 +949,12 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
             let oldH = CGFloat(state.textElements[idx].transform.size.height)
             let newW = max(110, min(780, oldW + localDX * signX))
             let newH = max(48, min(960, oldH + localDY * signY))
-            let appliedDW = newW - oldW
-            let appliedDH = newH - oldH
+            let appliedVisualDW = (newW - oldW) * scale
+            let appliedVisualDH = (newH - oldH) * scale
 
-            // Shift center by half the applied delta along rotated axes so opposite corner stays pinned!
-            let shiftLocalX = appliedDW * 0.5 * signX
-            let shiftLocalY = appliedDH * 0.5 * signY
+            // Shift center by half the applied visual delta along rotated axes so opposite corner stays pinned!
+            let shiftLocalX = appliedVisualDW * 0.5 * signX
+            let shiftLocalY = appliedVisualDH * 0.5 * signY
             let cosFwd = cos(rot)
             let sinFwd = sin(rot)
             let worldShiftX = shiftLocalX * cosFwd - shiftLocalY * sinFwd
@@ -854,11 +971,12 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
     private func resizeElementEdge(id: UUID, edge: ResizeEdge, worldDelta: CGPoint) {
         delegate?.overlayView(self) { state in
             func applyEdgeResize(transform: inout ElementTransform, minW: CGFloat, maxW: CGFloat, minH: CGFloat, maxH: CGFloat) {
+                let scale = max(0.05, CGFloat(transform.scale))
                 let rot = CGFloat(transform.rotationRadians)
                 let cosR = cos(-rot)
                 let sinR = sin(-rot)
-                let localDX = worldDelta.x * cosR - worldDelta.y * sinR
-                let localDY = worldDelta.x * sinR + worldDelta.y * cosR
+                let localDX = (worldDelta.x * cosR - worldDelta.y * sinR) / scale
+                let localDY = (worldDelta.x * sinR + worldDelta.y * cosR) / scale
 
                 let oldW = CGFloat(transform.size.width)
                 let oldH = CGFloat(transform.size.height)
@@ -870,16 +988,16 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
                 switch edge {
                 case .right:
                     newW = max(minW, min(maxW, oldW + localDX))
-                    shiftLocalX = (newW - oldW) * 0.5
+                    shiftLocalX = (newW - oldW) * scale * 0.5
                 case .left:
                     newW = max(minW, min(maxW, oldW - localDX))
-                    shiftLocalX = -(newW - oldW) * 0.5
+                    shiftLocalX = -(newW - oldW) * scale * 0.5
                 case .bottom:
                     newH = max(minH, min(maxH, oldH + localDY))
-                    shiftLocalY = (newH - oldH) * 0.5
+                    shiftLocalY = (newH - oldH) * scale * 0.5
                 case .top:
                     newH = max(minH, min(maxH, oldH - localDY))
-                    shiftLocalY = -(newH - oldH) * 0.5
+                    shiftLocalY = -(newH - oldH) * scale * 0.5
                 }
 
                 let cosFwd = cos(rot)
@@ -959,25 +1077,27 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    private func drawSnapGuides(verticalCenter: Bool, horizontalCenter: Bool) {
-        guard verticalCenter || horizontalCenter else {
+    private func drawSnapGuides(verticalX: CGFloat?, horizontalY: CGFloat?) {
+        guard verticalX != nil || horizontalY != nil else {
             clearSnapGuides()
             return
         }
         let path = UIBezierPath()
-        if verticalCenter {
-            path.move(to: CGPoint(x: bounds.midX, y: 0))
-            path.addLine(to: CGPoint(x: bounds.midX, y: bounds.height))
+        if let vx = verticalX {
+            path.move(to: CGPoint(x: vx, y: 0))
+            path.addLine(to: CGPoint(x: vx, y: bounds.height))
         }
-        if horizontalCenter {
-            path.move(to: CGPoint(x: 0, y: bounds.midY))
-            path.addLine(to: CGPoint(x: bounds.width, y: bounds.midY))
+        if let hy = horizontalY {
+            path.move(to: CGPoint(x: 0, y: hy))
+            path.addLine(to: CGPoint(x: bounds.width, y: hy))
         }
         snapGuideLayer.path = path.cgPath
     }
 
     private func clearSnapGuides() {
         snapGuideLayer.path = nil
+        activeSnapGuideX = nil
+        activeSnapGuideY = nil
     }
 
     // MARK: - UIGestureRecognizerDelegate
@@ -1050,6 +1170,7 @@ private final class RichTextOverlayCardView: UIView, UITextViewDelegate {
     var onTapLink: ((URL) -> Void)?
 
     private let textView = UITextView()
+    private var cachedAttributedTextData: Data?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1097,17 +1218,20 @@ private final class RichTextOverlayCardView: UIView, UITextViewDelegate {
         textView.textContainerInset = UIEdgeInsets(top: inset, left: inset, bottom: inset, right: inset)
         textView.frame = bounds
 
-        let attributed = element.decodedAttributedString()
-        if attributed.length == 0 {
-            textView.attributedText = NSAttributedString(
-                string: "双击编辑富文本…",
-                attributes: [
-                    .font: UIFont.systemFont(ofSize: 16),
-                    .foregroundColor: UIColor.tertiaryLabel
-                ]
-            )
-        } else {
-            textView.attributedText = attributed
+        if cachedAttributedTextData != element.attributedTextData {
+            cachedAttributedTextData = element.attributedTextData
+            let attributed = element.decodedAttributedString()
+            if attributed.length == 0 {
+                textView.attributedText = NSAttributedString(
+                    string: "双击编辑富文本…",
+                    attributes: [
+                        .font: UIFont.systemFont(ofSize: 16),
+                        .foregroundColor: UIColor.tertiaryLabel
+                    ]
+                )
+            } else {
+                textView.attributedText = attributed
+            }
         }
 
         setLinkInteractionEnabled(interactionMode == .review)
@@ -1137,6 +1261,8 @@ private final class RichTextOverlayCardView: UIView, UITextViewDelegate {
 
 private final class ImageOverlayCardView: UIView {
     private let imageView = UIImageView()
+    private var cachedMediaKey: String?
+    private var cachedCropRect: CodableRect?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1150,7 +1276,7 @@ private final class ImageOverlayCardView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(with element: ImageElement, sourceImage: UIImage?) {
+    func configure(with element: ImageElement, mediaKey: String, imageProvider: () -> UIImage?) {
         transform = .identity
         let w = CGFloat(element.transform.size.width * element.transform.scale)
         let h = CGFloat(element.transform.size.height * element.transform.scale)
@@ -1162,17 +1288,22 @@ private final class ImageOverlayCardView: UIView {
         imageView.frame = bounds
         imageView.layer.cornerRadius = CGFloat(element.cornerRadius)
 
-        if let sourceImage {
-            imageView.image = PageThumbnailGenerator.applyNormalizedCrop(
-                element.cropRectNormalized.cgRect,
-                to: sourceImage
-            )
-            imageView.backgroundColor = .clear
-        } else {
-            imageView.image = UIImage(systemName: "photo")
-            imageView.contentMode = .scaleAspectFit
-            imageView.tintColor = .secondaryLabel
-            imageView.backgroundColor = .secondarySystemFill
+        if cachedMediaKey != mediaKey || cachedCropRect != element.cropRectNormalized {
+            cachedMediaKey = mediaKey
+            cachedCropRect = element.cropRectNormalized
+            if let sourceImage = imageProvider() {
+                imageView.contentMode = .scaleToFill
+                imageView.image = PageThumbnailGenerator.applyNormalizedCrop(
+                    element.cropRectNormalized.cgRect,
+                    to: sourceImage
+                )
+                imageView.backgroundColor = .clear
+            } else {
+                imageView.image = UIImage(systemName: "photo")
+                imageView.contentMode = .scaleAspectFit
+                imageView.tintColor = .secondaryLabel
+                imageView.backgroundColor = .secondarySystemFill
+            }
         }
 
         if element.showsShadow {

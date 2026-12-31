@@ -186,7 +186,7 @@ public struct HyperlinkEditorSheet: View {
                 }
             }
         }
-        .frame(minWidth: 480, minHeight: 500)
+        .adaptiveSheetFrame(idealWidth: 480, idealHeight: 500)
     }
 
     private func normalizedExternalURL() -> URL? {

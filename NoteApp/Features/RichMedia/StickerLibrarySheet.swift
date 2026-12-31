@@ -87,7 +87,7 @@ public struct StickerLibrarySheet: View {
                 }
             }
         }
-        .frame(minWidth: 580, minHeight: 480)
+        .adaptiveSheetFrame(idealWidth: 580, idealHeight: 480)
     }
 
     private var customStickersGrid: some View {

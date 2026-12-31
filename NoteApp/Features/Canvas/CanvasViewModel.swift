@@ -88,6 +88,9 @@ public final class CanvasViewModel {
     public var allowsFingerDrawing: Bool = false
     public var showsPencilHoverCursor: Bool = true
     public var currentZoomScale: CGFloat = 1.0
+    public var isRulerActive: Bool = false
+    public var isZoomLocked: Bool = false
+    public var isZoomWindowActive: Bool = false
 
     // Study Tape tool settings
     public var tapeDrawMode: TapeDrawMode = .straightLine
@@ -131,6 +134,8 @@ public final class CanvasViewModel {
 
     /// Incremented to tell the UIKit container to fit the page cleanly to the viewport width.
     public var fitToWidthRequestToken: UUID = UUID()
+    /// Pending relative zoom step (e.g. Magic Keyboard ⌘+ / ⌘-).
+    public var pendingZoomStepRequest: (token: UUID, factor: CGFloat)?
     /// Pending explicit `PKTool` switch triggered from SwiftUI or Radial Palette.
     public var pendingToolRequest: (token: UUID, action: RadialQuickAction)?
     /// Pending favorite pen slot preset switch (#5 快捷笔盒).
@@ -561,6 +566,60 @@ public final class CanvasViewModel {
     }
 
     @discardableResult
+    public func createRichTextWithHyperlink(
+        at center: CGPoint,
+        url: URL,
+        title: String? = nil
+    ) -> RichTextElement {
+        let isDarkPaper = activePage?.paperColor.isDark == true && activePage?.hasPDFBackground != true
+        let displayTitle: String = {
+            let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmed.isEmpty { return trimmed }
+            return url.host ?? url.absoluteString
+        }()
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 4
+        let attributed = NSAttributedString(
+            string: displayTitle,
+            attributes: [
+                .font: UIFont.systemFont(ofSize: 17, weight: .medium),
+                .foregroundColor: UIColor.systemBlue,
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+                .link: url,
+                .paragraphStyle: paragraph
+            ]
+        )
+
+        let measured = attributed.boundingRect(
+            with: CGSize(width: 300, height: 180),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            context: nil
+        )
+        let boxSize = CGSize(
+            width: max(180, min(360, ceil(measured.width) + 36)),
+            height: max(56, min(200, ceil(measured.height) + 28))
+        )
+
+        let element = RichTextElement(
+            transform: ElementTransform(center: center, size: boxSize),
+            attributedTextData: RichTextElement.encodeAttributedString(attributed),
+            plainTextPreview: displayTitle,
+            backgroundColorHex: isDarkPaper ? "#262A34" : "#FFFFFF",
+            borderColorHex: "#93C5FD",
+            cornerRadius: 10,
+            padding: 12,
+            zIndex: overlayState.nextZIndex()
+        )
+        commitOverlayMutation { state in
+            state.textElements.append(element)
+        }
+        selectedElementID = element.id
+        editingRichTextID = nil
+        return element
+    }
+
+    @discardableResult
     public func addImageElement(
         mediaFileName: String,
         naturalSize: CGSize,
@@ -657,6 +716,34 @@ public final class CanvasViewModel {
             CanvasClipboardManager.shared.copyImage(img, fromNotebookID: notebookID, pageID: pageID)
             onToastMessage?("已复制图片（可切换页面后粘贴）")
         }
+    }
+
+    /// Unified keyboard/command copy: copies selected overlay object if any, else active Lasso/page ink.
+    public func copySelectionOrInk() {
+        if let selectedID = selectedElementID {
+            copyOverlayElementToClipboard(id: selectedID)
+            HapticFeedbackEngine.shared.toolSelected()
+        } else {
+            triggerInkCommand(.copyLassoSelection)
+        }
+    }
+
+    /// Unified keyboard/command cut: cuts selected overlay object if any, else active Lasso ink.
+    public func cutSelectionOrInk() {
+        if let selectedID = selectedElementID {
+            copyOverlayElementToClipboard(id: selectedID)
+            deleteElement(selectedID)
+            HapticFeedbackEngine.shared.toolSelected()
+        } else {
+            triggerInkCommand(.cutLassoSelection)
+        }
+    }
+
+    public func deleteSelectedElementIfAny() {
+        guard let selectedID = selectedElementID else { return }
+        deleteElement(selectedID)
+        HapticFeedbackEngine.shared.toolSelected()
+        onToastMessage?("已删除选中对象")
     }
 
     @discardableResult
@@ -866,6 +953,38 @@ public final class CanvasViewModel {
 
     public func requestFitToWidth() {
         fitToWidthRequestToken = UUID()
+    }
+
+    public func requestZoomStep(factor: CGFloat) {
+        pendingZoomStepRequest = (UUID(), factor)
+    }
+
+    public func toggleRuler() {
+        if !isRulerActive && interactionMode != .handwriting {
+            interactionMode = .handwriting
+            selectedElementID = nil
+            editingRichTextID = nil
+        }
+        isRulerActive.toggle()
+        HapticFeedbackEngine.shared.toolSelected()
+        onToastMessage?(isRulerActive ? "已开启 PencilKit 标尺（双指可旋转角度）" : "已关闭标尺")
+    }
+
+    public func toggleZoomLock() {
+        isZoomLocked.toggle()
+        HapticFeedbackEngine.shared.toolSelected()
+        onToastMessage?(isZoomLocked ? "已锁定缩放与防误触翻页" : "已解锁画布缩放")
+    }
+
+    public func toggleZoomWindow() {
+        if !isZoomWindowActive {
+            interactionMode = .handwriting
+            selectedElementID = nil
+            editingRichTextID = nil
+        }
+        isZoomWindowActive.toggle()
+        HapticFeedbackEngine.shared.toolSelected()
+        onToastMessage?(isZoomWindowActive ? "已开启放大书写框（支持自动前进与换行）" : "已关闭放大书写框")
     }
 
     // MARK: - Debounced Disk Persistence & Thumbnail Regeneration

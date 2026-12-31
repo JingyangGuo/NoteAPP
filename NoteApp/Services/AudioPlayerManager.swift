@@ -23,6 +23,9 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
 
     private var player: AVAudioPlayer?
     private var progressTimer: Timer?
+    private var wasPlayingBeforeInterruption: Bool = false
+    nonisolated(unsafe) private var interruptionObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var routeChangeObserver: NSObjectProtocol?
 
     public var progress: Double {
         guard duration > 0.01 else { return 0 }
@@ -31,6 +34,57 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
 
     private override init() {
         super.init()
+        registerAudioSessionObservers()
+    }
+
+    private func registerAudioSessionObservers() {
+        let session = AVAudioSession.sharedInstance()
+
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] notification in
+            let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let optionsRaw = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+            guard let typeRaw else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch AVAudioSession.InterruptionType(rawValue: typeRaw) {
+                case .began:
+                    self.wasPlayingBeforeInterruption = self.isPlaying
+                    if self.isPlaying {
+                        self.pause()
+                    }
+                case .ended:
+                    let shouldRestore = self.wasPlayingBeforeInterruption
+                    self.wasPlayingBeforeInterruption = false
+                    if shouldRestore,
+                       let optionsRaw,
+                       AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume) {
+                        self.resume()
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] notification in
+            let reasonRaw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            guard let reasonRaw else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if AVAudioSession.RouteChangeReason(rawValue: reasonRaw) == .oldDeviceUnavailable,
+                   self.isPlaying {
+                    self.pause()
+                }
+            }
+        }
     }
 
     // MARK: - Playback Controls
@@ -101,12 +155,14 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
         stopProgressTimer()
         player?.stop()
         player = nil
+        wasPlayingBeforeInterruption = false
         activeAudioID = nil
         activeTitle = ""
         activeMarkers = []
         isPlaying = false
         currentTime = 0
         duration = 0
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     public func seek(toProgress normalized: Double) {

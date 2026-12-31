@@ -39,9 +39,28 @@ public struct PageRecallRecord: Codable, Equatable, Sendable {
     public var lastGrade: RecallMasteryGrade
     public var reviewCount: Int
     public var lastReviewedAt: Date
+    /// Backward-compatible spaced repetition schedule fields (optional so older JSON records decode cleanly).
+    public var nextReviewAt: Date?
+    public var intervalDays: Int?
+
+    public init(
+        pageID: UUID,
+        lastGrade: RecallMasteryGrade,
+        reviewCount: Int,
+        lastReviewedAt: Date,
+        nextReviewAt: Date? = nil,
+        intervalDays: Int? = nil
+    ) {
+        self.pageID = pageID
+        self.lastGrade = lastGrade
+        self.reviewCount = reviewCount
+        self.lastReviewedAt = lastReviewedAt
+        self.nextReviewAt = nextReviewAt
+        self.intervalDays = intervalDays
+    }
 }
 
-/// Persists Active Recall study progress per page (`UserDefaults` JSON).
+/// Persists Active Recall study progress and spaced-repetition intervals per page (`UserDefaults` JSON).
 @MainActor
 @Observable
 public final class ActiveRecallStore {
@@ -58,14 +77,82 @@ public final class ActiveRecallStore {
         records[pageID]
     }
 
-    public func submitGrade(_ grade: RecallMasteryGrade, for pageID: UUID) {
-        let existingCount = records[pageID]?.reviewCount ?? 0
-        records[pageID] = PageRecallRecord(
+    /// Computes Leitner / SM-2 style next interval in days based on previous interval and self-assessed grade.
+    public static func nextIntervalDays(for grade: RecallMasteryGrade, previousIntervalDays: Int) -> Int {
+        switch grade {
+        case .forgotten:
+            return 0
+        case .shaky:
+            return 1
+        case .mastered:
+            switch previousIntervalDays {
+            case ...0: return 3
+            case 1...3: return 7
+            case 4...7: return 14
+            case 8...14: return 30
+            default: return min(60, previousIntervalDays * 2)
+            }
+        }
+    }
+
+    @discardableResult
+    public func submitGrade(_ grade: RecallMasteryGrade, for pageID: UUID) -> PageRecallRecord {
+        let now = Date()
+        let existing = records[pageID]
+        let existingCount = existing?.reviewCount ?? 0
+        let prevInterval = existing?.intervalDays ?? 0
+        let nextInterval = Self.nextIntervalDays(for: grade, previousIntervalDays: prevInterval)
+        let nextDate: Date
+        if nextInterval <= 0 {
+            nextDate = now
+        } else {
+            nextDate = Calendar.current.date(byAdding: .day, value: nextInterval, to: now) ?? now.addingTimeInterval(Double(nextInterval) * 86_400)
+        }
+
+        let updated = PageRecallRecord(
             pageID: pageID,
             lastGrade: grade,
             reviewCount: existingCount + 1,
-            lastReviewedAt: Date()
+            lastReviewedAt: now,
+            nextReviewAt: nextDate,
+            intervalDays: nextInterval
         )
+        records[pageID] = updated
+        save()
+        return updated
+    }
+
+    /// Returns `true` when the page has never been reviewed, was forgotten, or has reached its scheduled review date.
+    public func isDue(pageID: UUID, now: Date = Date()) -> Bool {
+        guard let rec = records[pageID] else { return true }
+        if rec.lastGrade == .forgotten { return true }
+        if let dueAt = rec.nextReviewAt {
+            return dueAt <= now
+        }
+        // Backward compatibility for records created before spaced-repetition intervals were persisted
+        let fallbackDays = (rec.lastGrade == .mastered) ? 3 : 1
+        let fallbackDue = Calendar.current.date(byAdding: .day, value: fallbackDays, to: rec.lastReviewedAt) ?? rec.lastReviewedAt
+        return fallbackDue <= now
+    }
+
+    public func nextReviewSummary(for pageID: UUID, now: Date = Date()) -> String {
+        guard let rec = records[pageID] else { return "未复习 · 今日到期" }
+        if isDue(pageID: pageID, now: now) {
+            return rec.lastGrade == .forgotten ? "需立即巩固" : "今日待复习"
+        }
+        let targetDate = rec.nextReviewAt ?? now
+        let startToday = Calendar.current.startOfDay(for: now)
+        let startTarget = Calendar.current.startOfDay(for: targetDate)
+        let days = max(1, Calendar.current.dateComponents([.day], from: startToday, to: startTarget).day ?? 1)
+        return "\(days) 天后复习"
+    }
+
+    public func allRecordsSnapshot() -> [PageRecallRecord] {
+        Array(records.values)
+    }
+
+    public func replaceAllRecords(_ restored: [PageRecallRecord]) {
+        records = Dictionary(uniqueKeysWithValues: restored.map { ($0.pageID, $0) })
         save()
     }
 

@@ -13,12 +13,16 @@ private enum PageSidebarSheet: Identifiable {
     case addPage(anchorIndex: Int)
     case editTemplate(NotePage)
     case editPageTags(NotePage)
+    case batchTransfer([NotePage])
+    case batchExportPDF([NotePage])
 
     var id: String {
         switch self {
         case .addPage(let index): return "addPage-\(index)"
         case .editTemplate(let page): return "editTemplate-\(page.id.uuidString)"
         case .editPageTags(let page): return "editPageTags-\(page.id.uuidString)"
+        case .batchTransfer(let pages): return "batchTransfer-\(pages.count)"
+        case .batchExportPDF(let pages): return "batchExportPDF-\(pages.count)"
         }
     }
 }
@@ -41,6 +45,12 @@ public struct PageThumbnailSidebarView: View {
     @State private var renameDraftTitle: String = ""
     @State private var pagePendingDelete: NotePage?
     @State private var localRefreshToken: UUID = UUID()
+
+    // Multi-select batch management state
+    @State private var isSelectionMode: Bool = false
+    @State private var selectedPageIDs: Set<UUID> = []
+    @State private var isConfirmingBatchDelete: Bool = false
+    @State private var batchFeedbackBanner: String?
 
     public init(
         notebook: Notebook,
@@ -75,10 +85,40 @@ public struct PageThumbnailSidebarView: View {
         return idx
     }
 
+    private var selectedOrderedPages: [NotePage] {
+        orderedPages.filter { selectedPageIDs.contains($0.id) }
+    }
+
+    private var canDeleteSelectedBatch: Bool {
+        let selectedCount = selectedOrderedPages.count
+        return selectedCount > 0 && selectedCount < orderedPages.count
+    }
+
+    private var allSelectedAreBookmarked: Bool {
+        let items = selectedOrderedPages
+        return !items.isEmpty && items.allSatisfy(\.isBookmarked)
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             sidebarHeader
             Divider()
+
+            if let banner = batchFeedbackBanner {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.green)
+                    Text(banner)
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.green.opacity(0.10))
+                Divider()
+            }
 
             if displayedPages.isEmpty {
                 emptyFilterState
@@ -87,16 +127,23 @@ public struct PageThumbnailSidebarView: View {
                     ScrollView {
                         LazyVStack(spacing: 14) {
                             ForEach(displayedPages) { page in
+                                let isBatchChecked = selectedPageIDs.contains(page.id)
                                 PageThumbnailCardView(
                                     page: page,
-                                    isSelected: page.id == selectedPageID,
-                                    isDropTargeted: dropTargetedPageID == page.id,
+                                    isSelected: isSelectionMode ? isBatchChecked : (page.id == selectedPageID),
+                                    isSelectionMode: isSelectionMode,
+                                    isBatchChecked: isBatchChecked,
+                                    isDropTargeted: !isSelectionMode && dropTargetedPageID == page.id,
                                     canDelete: orderedPages.count > 1,
                                     canMoveUp: page.pageIndex > 0,
                                     canMoveDown: page.pageIndex < orderedPages.count - 1,
                                     refreshKey: "\(thumbnailRefreshToken.uuidString)-\(localRefreshToken.uuidString)-\(page.updatedAt.timeIntervalSince1970)",
                                     onSelect: {
-                                        selectPage(page)
+                                        if isSelectionMode {
+                                            toggleBatchSelection(for: page)
+                                        } else {
+                                            selectPage(page)
+                                        }
                                     },
                                     onToggleBookmark: {
                                         toggleBookmark(page)
@@ -130,13 +177,15 @@ public struct PageThumbnailSidebarView: View {
                                 .id(page.id)
                                 .draggable(page.id.uuidString)
                                 .dropDestination(for: String.self) { droppedItems, _ in
-                                    guard filter == .all,
+                                    guard !isSelectionMode,
+                                          filter == .all,
                                           let sourceIDString = droppedItems.first,
                                           let sourceID = UUID(uuidString: sourceIDString) else {
                                         return false
                                     }
                                     return reorderPage(sourceID: sourceID, ontoTargetID: page.id)
                                 } isTargeted: { targeted in
+                                    guard !isSelectionMode else { return }
                                     withAnimation(.easeInOut(duration: 0.14)) {
                                         dropTargetedPageID = targeted ? page.id : (dropTargetedPageID == page.id ? nil : dropTargetedPageID)
                                     }
@@ -145,16 +194,21 @@ public struct PageThumbnailSidebarView: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.top, 12)
-                        .padding(.bottom, 96)
+                        .padding(.bottom, isSelectionMode ? 24 : 96)
                     }
                     .onChange(of: selectedPageID) { _, newID in
-                        if let newID {
+                        if !isSelectionMode, let newID {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 scrollProxy.scrollTo(newID, anchor: .center)
                             }
                         }
                     }
                 }
+            }
+
+            if isSelectionMode {
+                Divider()
+                batchActionBar
             }
         }
         .background(Color(uiColor: .secondarySystemGroupedBackground))
@@ -190,6 +244,26 @@ public struct PageThumbnailSidebarView: View {
                     notebook.updatedAt = Date()
                     try? modelContext.save()
                 }
+            case .batchTransfer(let pages):
+                BatchMoveOrCopyPagesSheet(
+                    sourceNotebook: notebook,
+                    selectedPages: pages,
+                    canMoveOut: pages.count < orderedPages.count
+                ) { count, targetTitle, didMove in
+                    if didMove {
+                        ensureValidSelectedPageAfterBatchRemoval(removedIDs: Set(pages.map(\.id)))
+                    }
+                    exitSelectionMode()
+                    localRefreshToken = UUID()
+                    showBatchBanner(didMove ? "已移动 \(count) 页至《\(targetTitle)》" : "已复制 \(count) 页至《\(targetTitle)》")
+                }
+            case .batchExportPDF(let pages):
+                PDFExportSheet(
+                    notebook: notebook,
+                    currentPage: nil,
+                    initialPageRange: .allPages,
+                    explicitPages: pages
+                )
             }
         }
         .alert(
@@ -228,38 +302,76 @@ public struct PageThumbnailSidebarView: View {
         } message: { _ in
             Text("该页将移入「最近删除」回收站保留 30 天，期间可随时恢复。")
         }
+        .alert("批量删除 \(selectedOrderedPages.count) 页？", isPresented: $isConfirmingBatchDelete) {
+            Button("取消", role: .cancel) {}
+            Button("移入回收站", role: .destructive) {
+                batchDeleteSelectedPages()
+            }
+        } message: {
+            Text("选中的 \(selectedOrderedPages.count) 页将移入「最近删除」回收站保留 30 天，期间可随时恢复。")
+        }
     }
 
     // MARK: - Subviews
 
     private var sidebarHeader: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             HStack(spacing: 6) {
-                Text("页面 (\(orderedPages.count))")
+                Text(isSelectionMode ? "已选 \(selectedOrderedPages.count) 页" : "页面 (\(orderedPages.count))")
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                 Spacer()
-                Button {
-                    quickInsertDefaultPage()
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.caption.weight(.bold))
-                        .frame(width: 26, height: 24)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
-                .help("快速添加一页")
 
-                Button {
-                    activeSheet = .addPage(anchorIndex: currentSelectedIndex)
-                } label: {
-                    Image(systemName: "doc.badge.plus")
-                        .font(.caption.weight(.semibold))
-                        .frame(width: 26, height: 24)
+                if isSelectionMode {
+                    Button(selectedPageIDs.count == displayedPages.count && !displayedPages.isEmpty ? "全不选" : "全选") {
+                        toggleSelectAllDisplayed()
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    Button("完成") {
+                        exitSelectionMode()
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                } else {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isSelectionMode = true
+                            selectedPageIDs = []
+                        }
+                    } label: {
+                        Text("选择")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help("多选页面进行批量书签、复制、移动、导出或删除")
+
+                    Button {
+                        quickInsertDefaultPage()
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 24, height: 22)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .help("快速添加一页")
+
+                    Button {
+                        activeSheet = .addPage(anchorIndex: currentSelectedIndex)
+                    } label: {
+                        Image(systemName: "doc.badge.plus")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 24, height: 22)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help("选择纸张模板或导入 PDF")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .help("选择纸张模板或导入 PDF")
             }
 
             Picker("过滤", selection: $filter) {
@@ -269,8 +381,98 @@ public struct PageThumbnailSidebarView: View {
             .pickerStyle(.segmented)
             .controlSize(.small)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.vertical, 10)
+    }
+
+    private var batchActionBar: some View {
+        let hasSelection = !selectedOrderedPages.isEmpty
+        return VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                batchActionButton(
+                    title: allSelectedAreBookmarked ? "取消书签" : "加书签",
+                    symbol: allSelectedAreBookmarked ? "bookmark.slash" : "bookmark.fill",
+                    tint: .orange,
+                    disabled: !hasSelection
+                ) {
+                    batchToggleBookmarks()
+                }
+
+                batchActionButton(
+                    title: "复制",
+                    symbol: "doc.on.doc",
+                    tint: .accentColor,
+                    disabled: !hasSelection
+                ) {
+                    batchDuplicateSelectedPages()
+                }
+
+                batchActionButton(
+                    title: "跨本移/复",
+                    symbol: "folder.badge.plus",
+                    tint: .indigo,
+                    disabled: !hasSelection
+                ) {
+                    activeSheet = .batchTransfer(selectedOrderedPages)
+                }
+            }
+
+            HStack(spacing: 6) {
+                batchActionButton(
+                    title: "导出 PDF",
+                    symbol: "doc.richtext",
+                    tint: .teal,
+                    disabled: !hasSelection
+                ) {
+                    activeSheet = .batchExportPDF(selectedOrderedPages)
+                }
+
+                batchActionButton(
+                    title: "删除",
+                    symbol: "trash",
+                    tint: .red,
+                    disabled: !canDeleteSelectedBatch
+                ) {
+                    isConfirmingBatchDelete = true
+                }
+            }
+
+            if hasSelection && !canDeleteSelectedBatch {
+                Text("至少需保留 1 页，不可全选删除")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color(uiColor: .tertiarySystemGroupedBackground))
+    }
+
+    private func batchActionButton(
+        title: String,
+        symbol: String,
+        tint: Color,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: symbol)
+                    .font(.caption.weight(.semibold))
+                Text(title)
+                    .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(disabled ? Color.secondary.opacity(0.45) : tint)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(disabled ? Color.secondary.opacity(0.08) : tint.opacity(0.12))
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
     }
 
     private var emptyFilterState: some View {
@@ -302,6 +504,7 @@ public struct PageThumbnailSidebarView: View {
 
     private func toggleBookmark(_ page: NotePage) {
         page.isBookmarked.toggle()
+        page.bookmarkedAt = page.isBookmarked ? Date() : nil
         page.updatedAt = Date()
         try? modelContext.save()
         UISelectionFeedbackGenerator().selectionChanged()
@@ -356,6 +559,11 @@ public struct PageThumbnailSidebarView: View {
             createdAt: now,
             updatedAt: now
         )
+        clone.customTemplateID = source.customTemplateID
+        clone.tagsCSV = source.tagsCSV
+        clone.recognizedTextIndex = source.recognizedTextIndex
+        clone.bookmarkLabel = source.bookmarkLabel
+        clone.bookmarkColorHex = source.bookmarkColorHex
         modelContext.insert(clone)
 
         try? NoteStorageManager.shared.duplicatePageStorage(
@@ -430,6 +638,145 @@ public struct PageThumbnailSidebarView: View {
         TrashBinManager.movePageToTrash(page, in: modelContext)
         UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
     }
+
+    // MARK: - Multi-Select Batch Operations
+
+    private func toggleBatchSelection(for page: NotePage) {
+        if selectedPageIDs.contains(page.id) {
+            selectedPageIDs.remove(page.id)
+        } else {
+            selectedPageIDs.insert(page.id)
+        }
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    private func toggleSelectAllDisplayed() {
+        let visibleIDs = Set(displayedPages.map(\.id))
+        if selectedPageIDs.isSuperset(of: visibleIDs) && !visibleIDs.isEmpty {
+            selectedPageIDs.subtract(visibleIDs)
+        } else {
+            selectedPageIDs.formUnion(visibleIDs)
+        }
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    private func exitSelectionMode() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            isSelectionMode = false
+            selectedPageIDs.removeAll()
+        }
+    }
+
+    private func showBatchBanner(_ message: String) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            batchFeedbackBanner = message
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.6))
+            if batchFeedbackBanner == message {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    batchFeedbackBanner = nil
+                }
+            }
+        }
+    }
+
+    private func batchToggleBookmarks() {
+        let items = selectedOrderedPages
+        guard !items.isEmpty else { return }
+        let targetState = !allSelectedAreBookmarked
+        let now = Date()
+        for page in items {
+            page.isBookmarked = targetState
+            page.bookmarkedAt = targetState ? (page.bookmarkedAt ?? now) : nil
+            page.updatedAt = now
+        }
+        notebook.updatedAt = now
+        try? modelContext.save()
+        UISelectionFeedbackGenerator().selectionChanged()
+        showBatchBanner(targetState ? "已为 \(items.count) 页添加书签" : "已取消 \(items.count) 页书签")
+    }
+
+    private func batchDuplicateSelectedPages() {
+        let items = selectedOrderedPages
+        guard !items.isEmpty else { return }
+        let now = Date()
+        var ordered = orderedPages
+        let lastSelectedIdx = items.compactMap { item in ordered.firstIndex(where: { $0.id == item.id }) }.max() ?? (ordered.count - 1)
+        var insertionCursor = min(ordered.count, lastSelectedIdx + 1)
+
+        var clones: [NotePage] = []
+        for source in items {
+            let clone = NotePage(
+                pageIndex: insertionCursor,
+                title: source.title.isEmpty ? "" : "\(source.title) 副本",
+                isBookmarked: source.isBookmarked,
+                paperTemplate: source.paperTemplate,
+                paperColor: source.paperColor,
+                size: source.pageSize,
+                drawingFileName: source.drawingFileName,
+                elementsFileName: source.elementsFileName,
+                thumbnailFileName: source.thumbnailFileName,
+                pdfBackgroundFileName: source.pdfBackgroundFileName,
+                pdfBackgroundPageIndex: source.pdfBackgroundPageIndex,
+                notebook: notebook,
+                createdAt: now,
+                updatedAt: now
+            )
+            clone.customTemplateID = source.customTemplateID
+            clone.tagsCSV = source.tagsCSV
+            clone.recognizedTextIndex = source.recognizedTextIndex
+            clone.bookmarkLabel = source.bookmarkLabel
+            clone.bookmarkColorHex = source.bookmarkColorHex
+            clone.bookmarkedAt = source.bookmarkedAt
+
+            modelContext.insert(clone)
+            try? NoteStorageManager.shared.duplicatePageStorage(from: source.id, to: clone.id, in: notebook.id)
+            ordered.insert(clone, at: insertionCursor)
+            insertionCursor += 1
+            clones.append(clone)
+        }
+
+        notebook.reindexPages(using: ordered)
+        notebook.updatedAt = now
+        try? modelContext.save()
+
+        for clone in clones {
+            PageThumbnailGenerator.generateAndSaveThumbnail(for: clone)
+        }
+        if let firstClone = clones.first {
+            selectPage(firstClone)
+        }
+        localRefreshToken = UUID()
+        exitSelectionMode()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showBatchBanner("已批量复制 \(clones.count) 页")
+    }
+
+    private func batchDeleteSelectedPages() {
+        let items = selectedOrderedPages
+        guard canDeleteSelectedBatch else { return }
+        let removedIDs = Set(items.map(\.id))
+        ensureValidSelectedPageAfterBatchRemoval(removedIDs: removedIDs)
+
+        for page in items {
+            TrashBinManager.movePageToTrash(page, in: modelContext)
+        }
+
+        exitSelectionMode()
+        localRefreshToken = UUID()
+        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+        showBatchBanner("已将 \(items.count) 页移入回收站")
+    }
+
+    private func ensureValidSelectedPageAfterBatchRemoval(removedIDs: Set<UUID>) {
+        if let currentID = selectedPageID, removedIDs.contains(currentID) {
+            if let surviving = orderedPages.first(where: { !removedIDs.contains($0.id) }) {
+                selectedPageID = surviving.id
+                notebook.lastOpenedPageIndex = surviving.pageIndex
+            }
+        }
+    }
 }
 
 // MARK: - Individual Page Thumbnail Card
@@ -437,6 +784,8 @@ public struct PageThumbnailSidebarView: View {
 private struct PageThumbnailCardView: View {
     let page: NotePage
     let isSelected: Bool
+    let isSelectionMode: Bool
+    let isBatchChecked: Bool
     let isDropTargeted: Bool
     let canDelete: Bool
     let canMoveUp: Bool
@@ -505,16 +854,26 @@ private struct PageThumbnailCardView: View {
                 }
                 .buttonStyle(.plain)
 
-                // Bookmark ribbon button
-                Button(action: onToggleBookmark) {
-                    Image(systemName: page.isBookmarked ? "bookmark.fill" : "bookmark")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(page.isBookmarked ? .orange : .secondary)
-                        .padding(6)
+                // Top-right batch selection checkmark (selection mode) OR bookmark ribbon button
+                if isSelectionMode {
+                    Image(systemName: isBatchChecked ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(isBatchChecked ? Color.accentColor : Color.secondary)
+                        .padding(4)
                         .background(.ultraThinMaterial, in: Circle())
+                        .padding(6)
+                        .allowsHitTesting(false)
+                } else {
+                    Button(action: onToggleBookmark) {
+                        Image(systemName: page.isBookmarked ? "bookmark.fill" : "bookmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(page.isBookmarked ? Color(hex: page.effectiveBookmarkColorHex) : .secondary)
+                            .padding(6)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(6)
                 }
-                .buttonStyle(.plain)
-                .padding(6)
 
                 // PDF badge on top-left when page uses imported PDF background
                 if page.hasPDFBackground {
@@ -547,8 +906,11 @@ private struct PageThumbnailCardView: View {
                             .fill(isSelected ? Color.accentColor : Color.secondary.opacity(0.16))
                     )
 
-                if !page.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(page.title)
+                let subtitleText = page.isBookmarked && !page.bookmarkLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? page.bookmarkLabel
+                    : page.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !subtitleText.isEmpty {
+                    Text(subtitleText)
                         .font(.caption)
                         .foregroundStyle(isSelected ? .primary : .secondary)
                         .lineLimit(1)

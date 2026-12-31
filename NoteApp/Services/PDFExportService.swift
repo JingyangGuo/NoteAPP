@@ -23,6 +23,7 @@ public enum PDFExportPageRange: String, CaseIterable, Identifiable, Sendable {
     case allPages
     case currentPageOnly
     case bookmarkedOnly
+    case customRange
 
     public var id: String { rawValue }
 
@@ -31,13 +32,69 @@ public enum PDFExportPageRange: String, CaseIterable, Identifiable, Sendable {
         case .allPages: return "全部页面"
         case .currentPageOnly: return "仅当前页"
         case .bookmarkedOnly: return "仅书签页"
+        case .customRange: return "自定义页码"
         }
+    }
+}
+
+public enum PDFExportQuality: String, CaseIterable, Identifiable, Sendable {
+    case standard
+    case highPrint
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .standard: return "标准分享（2x 清晰 · 体积更小）"
+        case .highPrint: return "高清打印（3x 超清 · 最佳细节）"
+        }
+    }
+
+    public var inkRenderScale: CGFloat {
+        switch self {
+        case .standard: return 2.0
+        case .highPrint: return 3.0
+        }
+    }
+}
+
+public struct PDFExportOptions: Sendable {
+    public var tapeMode: PDFExportTapeMode
+    public var includePaperTemplate: Bool
+    public var includePageNumbersFooter: Bool
+    public var embedBookmarkOutline: Bool
+    public var quality: PDFExportQuality
+
+    public init(
+        tapeMode: PDFExportTapeMode = .asCurrentlyDisplayed,
+        includePaperTemplate: Bool = true,
+        includePageNumbersFooter: Bool = false,
+        embedBookmarkOutline: Bool = true,
+        quality: PDFExportQuality = .highPrint
+    ) {
+        self.tapeMode = tapeMode
+        self.includePaperTemplate = includePaperTemplate
+        self.includePageNumbersFooter = includePageNumbersFooter
+        self.embedBookmarkOutline = embedBookmarkOutline
+        self.quality = quality
+    }
+}
+
+public struct PDFExportResult: Sendable {
+    public let fileURL: URL
+    public let pageCount: Int
+    public let fileSizeBytes: Int64
+    public let bookmarkOutlineCount: Int
+
+    public var formattedFileSize: String {
+        ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
     }
 }
 
 /// Multi-layer high-resolution PDF exporter (#10 导出标准高清 PDF).
 /// Composites vector paper templates / original PDF backgrounds, high-DPI `PKDrawing` ink,
-/// and all top-layer interactive objects (`ImageElement`, `RichTextElement`, `AudioElement`, `StudyTapeItem`).
+/// top-layer interactive objects (`ImageElement`, `RichTextElement`, `AudioElement`, `StudyTapeItem`),
+/// optional page number footers, and native clickable PDF Table-of-Contents bookmarks (`PDFOutline`).
 public enum PDFExportService {
 
     @MainActor
@@ -47,19 +104,44 @@ public enum PDFExportService {
         tapeMode: PDFExportTapeMode,
         storage: NoteStorageManager = .shared
     ) throws -> URL {
-        let snapshots = pages.compactMap { PageThumbnailSnapshot(page: $0) }
-        guard !snapshots.isEmpty else {
+        let result = try exportNotebook(
+            notebook: notebook,
+            pages: pages,
+            options: PDFExportOptions(tapeMode: tapeMode),
+            storage: storage
+        )
+        return result.fileURL
+    }
+
+    @MainActor
+    public static func exportNotebook(
+        notebook: Notebook,
+        pages: [NotePage],
+        options: PDFExportOptions,
+        storage: NoteStorageManager = .shared
+    ) throws -> PDFExportResult {
+        var exportItems: [(page: NotePage, snapshot: PageThumbnailSnapshot)] = []
+        for page in pages {
+            if let snap = PageThumbnailSnapshot(page: page) {
+                exportItems.append((page: page, snapshot: snap))
+            }
+        }
+        guard !exportItems.isEmpty else {
             throw NoteStorageError.invalidSourceFile(URL(fileURLWithPath: "EmptyNotebook"))
         }
 
         let sanitizedTitle = notebook.title
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let fileName = (sanitizedTitle.isEmpty ? "NoteApp-Export" : sanitizedTitle) + ".pdf"
         let exportDir = FileManager.default.temporaryDirectory.appendingPathComponent("PDFExports", isDirectory: true)
         try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
         let outputURL = exportDir.appendingPathComponent(fileName, isDirectory: false)
+        if FileManager.default.fileExists(atPath: outputURL.path) {
+            try? FileManager.default.removeItem(at: outputURL)
+        }
 
         let metadata: [String: Any] = [
             kCGPDFContextCreator as String: "NoteApp for iPadOS",
@@ -68,11 +150,13 @@ public enum PDFExportService {
         let format = UIGraphicsPDFRendererFormat()
         format.documentInfo = metadata
 
-        let firstSize = snapshots[0].pageSize
+        let firstSize = exportItems[0].snapshot.pageSize
         let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: firstSize), format: format)
+        let totalExported = exportItems.count
 
         try renderer.writePDF(to: outputURL) { pdfContext in
-            for snapshot in snapshots {
+            for (exportIdx, item) in exportItems.enumerated() {
+                let snapshot = item.snapshot
                 let pageRect = CGRect(origin: .zero, size: snapshot.pageSize)
                 pdfContext.beginPage(withBounds: pageRect, pageInfo: [:])
                 let ctx = pdfContext.cgContext
@@ -81,29 +165,38 @@ public enum PDFExportService {
                     storage.loadPDFDocument(fileName: $0, in: snapshot.notebookID)
                 }
 
-                // 1. Vector paper template / custom template / imported PDF background
-                PaperTemplateRenderer.drawPageBackground(
-                    in: ctx,
-                    rect: pageRect,
-                    template: snapshot.paperTemplate,
-                    paperColor: snapshot.paperColor,
-                    pdfDocument: pdfDoc,
-                    pdfPageIndex: snapshot.pdfBackgroundPageIndex,
-                    customTemplateID: snapshot.customTemplateID
-                )
+                // 1. Vector paper template / custom template / imported PDF background (or clean white page)
+                if options.includePaperTemplate {
+                    PaperTemplateRenderer.drawPageBackground(
+                        in: ctx,
+                        rect: pageRect,
+                        template: snapshot.paperTemplate,
+                        paperColor: snapshot.paperColor,
+                        pdfDocument: pdfDoc,
+                        pdfPageIndex: snapshot.pdfBackgroundPageIndex,
+                        customTemplateID: snapshot.customTemplateID
+                    )
+                } else {
+                    ctx.setFillColor(UIColor.white.cgColor)
+                    ctx.fill(pageRect)
+                }
 
-                // 2. High-DPI PencilKit ink layer (3.0x crisp print quality)
+                // 2. High-DPI PencilKit ink layer
                 let drawing = storage.loadDrawing(
                     for: snapshot.pageID,
                     in: snapshot.notebookID,
                     fileName: snapshot.drawingFileName
                 )
                 if !drawing.strokes.isEmpty {
-                    let inkStyle: UIUserInterfaceStyle = (snapshot.paperColor.isDark && pdfDoc == nil && snapshot.customTemplateID == nil) ? .dark : .light
+                    let isDarkBackground = options.includePaperTemplate
+                        && snapshot.paperColor.isDark
+                        && pdfDoc == nil
+                        && snapshot.customTemplateID == nil
+                    let inkStyle: UIUserInterfaceStyle = isDarkBackground ? .dark : .light
                     let traits = UITraitCollection(userInterfaceStyle: inkStyle)
                     var inkImage: UIImage?
                     traits.performAsCurrent {
-                        inkImage = drawing.image(from: pageRect, scale: 3.0)
+                        inkImage = drawing.image(from: pageRect, scale: options.quality.inkRenderScale)
                     }
                     if let inkImage {
                         UIGraphicsPushContext(ctx)
@@ -118,7 +211,7 @@ public enum PDFExportService {
                     in: snapshot.notebookID,
                     fileName: snapshot.elementsFileName
                 )
-                switch tapeMode {
+                switch options.tapeMode {
                 case .asCurrentlyDisplayed:
                     break
                 case .allOpaque:
@@ -128,10 +221,94 @@ public enum PDFExportService {
                 }
 
                 renderOverlayElementsForPDF(overlay, snapshot: snapshot, storage: storage, in: ctx)
+
+                // 4. Optional clean page number footer
+                if options.includePageNumbersFooter {
+                    drawPageNumberFooter(
+                        pageNumber: exportIdx + 1,
+                        totalPages: totalExported,
+                        isDarkBackground: options.includePaperTemplate
+                            && snapshot.paperColor.isDark
+                            && pdfDoc == nil
+                            && snapshot.customTemplateID == nil,
+                        in: pageRect,
+                        ctx: ctx
+                    )
+                }
             }
         }
 
-        return outputURL
+        // 5. Embed native clickable PDF Outline bookmarks for all bookmarked pages
+        // Load into memory (Data) and write to a sibling temp URL before atomic replacement so PDFKit
+        // never overwrites a lazily streamed source file in-place.
+        var embeddedBookmarkCount = 0
+        if options.embedBookmarkOutline {
+            let bookmarkedEntries = exportItems.enumerated().filter { $0.element.page.isBookmarked }
+            if !bookmarkedEntries.isEmpty,
+               let rawPDFData = try? Data(contentsOf: outputURL),
+               let pdfDocument = PDFDocument(data: rawPDFData) {
+                let rootOutline = PDFOutline()
+                var candidateCount = 0
+                for (exportIndex, item) in bookmarkedEntries {
+                    guard let pdfPage = pdfDocument.page(at: exportIndex) else { continue }
+                    let child = PDFOutline()
+                    child.label = "\(item.page.resolvedBookmarkTitle) (P\(item.page.pageIndex + 1))"
+                    let topY = pdfPage.bounds(for: .mediaBox).height
+                    child.destination = PDFDestination(page: pdfPage, at: CGPoint(x: 0, y: topY))
+                    rootOutline.insertChild(child, at: rootOutline.numberOfChildren)
+                    candidateCount += 1
+                }
+                if candidateCount > 0 {
+                    pdfDocument.outlineRoot = rootOutline
+                    let tempOutlineURL = exportDir.appendingPathComponent("outline-\(UUID().uuidString).pdf", isDirectory: false)
+                    defer {
+                        if FileManager.default.fileExists(atPath: tempOutlineURL.path) {
+                            try? FileManager.default.removeItem(at: tempOutlineURL)
+                        }
+                    }
+                    if pdfDocument.write(to: tempOutlineURL) {
+                        do {
+                            _ = try FileManager.default.replaceItemAt(outputURL, withItemAt: tempOutlineURL)
+                            embeddedBookmarkCount = candidateCount
+                        } catch {
+                            // Fall back to keeping the intact rendered PDF without outline
+                            embeddedBookmarkCount = 0
+                        }
+                    }
+                }
+            }
+        }
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: outputURL.path)
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+
+        return PDFExportResult(
+            fileURL: outputURL,
+            pageCount: totalExported,
+            fileSizeBytes: fileSize,
+            bookmarkOutlineCount: embeddedBookmarkCount
+        )
+    }
+
+    private static func drawPageNumberFooter(
+        pageNumber: Int,
+        totalPages: Int,
+        isDarkBackground: Bool,
+        in pageRect: CGRect,
+        ctx: CGContext
+    ) {
+        let footerText = "\(pageNumber) / \(totalPages)" as NSString
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: (isDarkBackground ? UIColor.white : UIColor.darkGray).withAlphaComponent(0.68),
+            .paragraphStyle: paragraph
+        ]
+        let footerRect = CGRect(x: 24, y: pageRect.height - 26, width: pageRect.width - 48, height: 18)
+        UIGraphicsPushContext(ctx)
+        footerText.draw(in: footerRect, withAttributes: attrs)
+        UIGraphicsPopContext()
     }
 
     @MainActor

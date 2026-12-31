@@ -3,10 +3,15 @@ import SwiftUI
 /// Top professional iPadOS toolbar controlling Hybrid Canvas modes, Study Tape parameters,
 /// one-tap "Hide/Reveal All Tapes", unified Undo/Redo, Pencil Pro telemetry, and media insertion hooks.
 public struct CanvasToolbarView: View {
+    @Environment(\.adaptiveMetrics) private var metrics
+
     @Bindable public var viewModel: CanvasViewModel
     public let pageNumber: Int
     public let totalPages: Int
     public let isSidebarVisible: Bool
+    public var isCurrentPageBookmarked: Bool = false
+    public var currentPageBookmarkColorHex: String = BookmarkColorPreset.amber.hex
+    public var bookmarkCount: Int = 0
 
     public let onBackToLibrary: () -> Void
     public let onToggleSidebar: () -> Void
@@ -14,6 +19,9 @@ public struct CanvasToolbarView: View {
     public let onInsertPhoto: () -> Void
     public let onImportPDF: () -> Void
     public let onImportAudio: () -> Void
+    public var onToggleCurrentPageBookmark: (() -> Void)?
+    public var onOpenBookmarksOutline: (() -> Void)?
+    public var onOpenInNewWindow: (() -> Void)?
     public var onOpenStickers: (() -> Void)?
     public var onOpenActiveRecall: (() -> Void)?
     public var onOpenSearch: (() -> Void)?
@@ -34,12 +42,18 @@ public struct CanvasToolbarView: View {
         pageNumber: Int,
         totalPages: Int,
         isSidebarVisible: Bool,
+        isCurrentPageBookmarked: Bool = false,
+        currentPageBookmarkColorHex: String = BookmarkColorPreset.amber.hex,
+        bookmarkCount: Int = 0,
         onBackToLibrary: @escaping () -> Void,
         onToggleSidebar: @escaping () -> Void,
         onInsertRichText: @escaping () -> Void,
         onInsertPhoto: @escaping () -> Void,
         onImportPDF: @escaping () -> Void,
         onImportAudio: @escaping () -> Void,
+        onToggleCurrentPageBookmark: (() -> Void)? = nil,
+        onOpenBookmarksOutline: (() -> Void)? = nil,
+        onOpenInNewWindow: (() -> Void)? = nil,
         onOpenStickers: (() -> Void)? = nil,
         onOpenActiveRecall: (() -> Void)? = nil,
         onOpenSearch: (() -> Void)? = nil,
@@ -55,12 +69,18 @@ public struct CanvasToolbarView: View {
         self.pageNumber = pageNumber
         self.totalPages = totalPages
         self.isSidebarVisible = isSidebarVisible
+        self.isCurrentPageBookmarked = isCurrentPageBookmarked
+        self.currentPageBookmarkColorHex = currentPageBookmarkColorHex
+        self.bookmarkCount = bookmarkCount
         self.onBackToLibrary = onBackToLibrary
         self.onToggleSidebar = onToggleSidebar
         self.onInsertRichText = onInsertRichText
         self.onInsertPhoto = onInsertPhoto
         self.onImportPDF = onImportPDF
         self.onImportAudio = onImportAudio
+        self.onToggleCurrentPageBookmark = onToggleCurrentPageBookmark
+        self.onOpenBookmarksOutline = onOpenBookmarksOutline
+        self.onOpenInNewWindow = onOpenInNewWindow
         self.onOpenStickers = onOpenStickers
         self.onOpenActiveRecall = onOpenActiveRecall
         self.onOpenSearch = onOpenSearch
@@ -123,13 +143,18 @@ public struct CanvasToolbarView: View {
     // MARK: - Primary Bar
 
     private var primaryToolbarRow: some View {
-        HStack(spacing: 8) {
-            // Left: Back to Library + Page Sidebar Toggle + Page Counter
-            HStack(spacing: 6) {
+        HStack(spacing: metrics.tier == .compact ? 4 : 8) {
+            // Left: Back to Library + Page Sidebar Toggle + Quick Bookmark + Page Counter
+            HStack(spacing: metrics.tier == .compact ? 4 : 6) {
                 Button(action: onBackToLibrary) {
-                    Label("书架", systemImage: "chevron.left")
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
+                    if metrics.tier == .compact {
+                        Image(systemName: "chevron.left")
+                            .font(.subheadline.weight(.semibold))
+                    } else {
+                        Label("书架", systemImage: "chevron.left")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                    }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -144,19 +169,50 @@ public struct CanvasToolbarView: View {
                 .controlSize(.small)
                 .help("显示/隐藏页面缩略图侧边栏")
 
-                Text("\(pageNumber)/\(max(1, totalPages))")
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                // Quick one-tap Bookmark toggle (long-press or menu opens Bookmarks Outline)
+                if let onToggleCurrentPageBookmark {
+                    Button(action: onToggleCurrentPageBookmark) {
+                        Image(systemName: isCurrentPageBookmarked ? "bookmark.fill" : "bookmark")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isCurrentPageBookmarked ? Color(hex: currentPageBookmarkColorHex) : .secondary)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(isCurrentPageBookmarked ? Color(hex: currentPageBookmarkColorHex) : .secondary)
+                    .controlSize(.small)
+                    .help(isCurrentPageBookmarked ? "取消当前页书签" : "收藏当前页到书签")
+                }
+
+                if metrics.tier != .compact {
+                    Button {
+                        onOpenBookmarksOutline?()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("\(pageNumber)/\(max(1, totalPages))")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                            if bookmarkCount > 0 {
+                                Image(systemName: "bookmark.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.orange)
+                                Text("\(bookmarkCount)")
+                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("打开书签与页面目录")
+                }
             }
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
 
-            // Center: Hybrid Canvas Interaction Modes (horizontally scrollable on narrow width, never wraps)
+            // Center: Hybrid Canvas Interaction Modes (horizontally scrollable, adapts compact icons on narrow screens)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
                     ForEach(CanvasInteractionMode.allCases) { mode in
@@ -176,13 +232,15 @@ public struct CanvasToolbarView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: mode.symbolName)
                                     .font(.system(size: 12, weight: .semibold))
-                                Text(mode.displayName)
-                                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
-                                    .lineLimit(1)
+                                if !metrics.usesCompactToolbarLabels || isSelected {
+                                    Text(mode.displayName)
+                                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                                        .lineLimit(1)
+                                }
                             }
                             .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(isSelected ? .white : .primary)
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, metrics.usesCompactToolbarLabels && !isSelected ? 7 : 8)
                             .padding(.vertical, 6)
                             .background(
                                 Capsule()
@@ -195,12 +253,12 @@ public struct CanvasToolbarView: View {
                 .padding(3)
             }
             .background(Color.secondary.opacity(0.12), in: Capsule())
-            .frame(maxWidth: 460)
+            .frame(maxWidth: metrics.modePillMaxWidth)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
 
-            // Right: Global Tape Toggle + Undo/Redo + Insert Menu + Zoom Pill
-            HStack(spacing: 6) {
+            // Right: Global Tape Toggle + Undo/Redo + Direct Export PDF + Insert Menu + Zoom/More Menu
+            HStack(spacing: metrics.tier == .compact ? 4 : 6) {
                 // Quick global toggle for Study Tapes right in the primary bar whenever tapes exist
                 if viewModel.hasAnyStudyTapes {
                     Button {
@@ -225,7 +283,7 @@ public struct CanvasToolbarView: View {
                         viewModel.performUndo()
                     } label: {
                         Image(systemName: "arrow.uturn.backward")
-                            .frame(width: 24, height: 24)
+                            .frame(width: metrics.tier == .compact ? 20 : 24, height: 24)
                     }
                     .disabled(!viewModel.canUndo)
 
@@ -233,12 +291,37 @@ public struct CanvasToolbarView: View {
                         viewModel.performRedo()
                     } label: {
                         Image(systemName: "arrow.uturn.forward")
-                            .frame(width: 24, height: 24)
+                            .frame(width: metrics.tier == .compact ? 20 : 24, height: 24)
                     }
                     .disabled(!viewModel.canRedo)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+
+                // Quick GoodNotes-style Magnified Writing Window toggle on regular/expanded iPads
+                if metrics.showsDirectExportButtonInToolbar {
+                    Button {
+                        viewModel.toggleZoomWindow()
+                    } label: {
+                        Image(systemName: "viewfinder")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(viewModel.isZoomWindowActive ? Color.accentColor : Color.secondary)
+                    .controlSize(.small)
+                    .help("开启/关闭放大书写框 (⌘M)")
+                }
+
+                // Prominent Direct PDF Export button on regular & expanded iPads
+                if metrics.showsDirectExportButtonInToolbar, let onExportPDF {
+                    Button(action: onExportPDF) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("导出笔记本为高清 PDF")
+                }
 
                 // Insert Rich Media Menu
                 Menu {
@@ -273,30 +356,76 @@ public struct CanvasToolbarView: View {
                         }
                     }
                 } label: {
-                    Label("插入", systemImage: "plus")
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
+                    if metrics.usesCompactToolbarLabels {
+                        Image(systemName: "plus")
+                            .font(.subheadline.weight(.bold))
+                    } else {
+                        Label("插入", systemImage: "plus")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .fixedSize(horizontal: true, vertical: false)
 
-                // Zoom Fit Pill & Workspace Layout / Settings Menu
+                // Zoom Fit Pill & Workspace Layout / Bookmarks / Export / Multi-Window Menu
                 Menu {
-                    Section("阅读与排版模式") {
+                    Section("阅读与多屏排版模式") {
                         Picker("视图模式", selection: $viewModel.readingLayout) {
                             ForEach(CanvasReadingLayout.allCases) { layout in
                                 Label(layout.displayName, systemImage: layout.symbolName).tag(layout)
+                            }
+                        }
+
+                        if let onOpenInNewWindow {
+                            Button(action: onOpenInNewWindow) {
+                                Label("在新窗口中双开此笔记（分屏 / Duo）", systemImage: "macwindow.badge.plus")
                             }
                         }
                     }
 
                     Divider()
 
-                    Button {
-                        viewModel.requestFitToWidth()
-                    } label: {
-                        Label("适配页面宽度 (Fit Width)", systemImage: "arrow.left.and.right.square")
+                    Section("书写辅助与画布控制") {
+                        Button {
+                            viewModel.toggleZoomWindow()
+                        } label: {
+                            Label(
+                                viewModel.isZoomWindowActive ? "关闭放大书写框 (⌘M)" : "开启放大书写框 (⌘M)",
+                                systemImage: "viewfinder"
+                            )
+                        }
+
+                        Button {
+                            viewModel.toggleRuler()
+                        } label: {
+                            Label(
+                                viewModel.isRulerActive ? "隐藏 PencilKit 直尺 (⌘R)" : "显示 PencilKit 直尺 (⌘R)",
+                                systemImage: "ruler"
+                            )
+                        }
+
+                        Button {
+                            viewModel.toggleZoomLock()
+                        } label: {
+                            Label(
+                                viewModel.isZoomLocked ? "解锁缩放与防误触翻页 (⌘L)" : "锁定缩放与防误触翻页 (⌘L)",
+                                systemImage: viewModel.isZoomLocked ? "lock.open" : "lock.fill"
+                            )
+                        }
+
+                        Button {
+                            viewModel.requestFitToWidth()
+                        } label: {
+                            Label("适配页面宽度 (⌘0)", systemImage: "arrow.left.and.right.square")
+                        }
+                    }
+
+                    if let onOpenBookmarksOutline {
+                        Button(action: onOpenBookmarksOutline) {
+                            Label("书签目录管理 (\(bookmarkCount))", systemImage: "bookmark.fill")
+                        }
                     }
 
                     if let onOpenSearch {
@@ -307,7 +436,7 @@ public struct CanvasToolbarView: View {
 
                     if let onExportPDF {
                         Button(action: onExportPDF) {
-                            Label("导出为标准高清 PDF", systemImage: "square.and.arrow.up")
+                            Label("导出笔记本为高清 PDF", systemImage: "square.and.arrow.up")
                         }
                     }
 
@@ -346,18 +475,32 @@ public struct CanvasToolbarView: View {
                     Toggle("显示顶部快捷笔盒", isOn: $showsFavoritePenBar)
                     Toggle("允许手指绘制（关闭则仅 Apple Pencil 手写，手指左/右滑翻页）", isOn: $viewModel.allowsFingerDrawing)
                 } label: {
-                    Text("\(Int(round(viewModel.currentZoomScale * 100)))%")
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                    HStack(spacing: 3) {
+                        if viewModel.isZoomLocked {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.orange)
+                        } else if viewModel.isRulerActive {
+                            Image(systemName: "ruler")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Text("\(Int(round(viewModel.currentZoomScale * 100)))%")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(viewModel.isZoomLocked ? Color.orange : Color.primary)
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, metrics.tier == .compact ? 6 : 8)
+                    .padding(.vertical, 6)
+                    .background(
+                        (viewModel.isZoomLocked ? Color.orange.opacity(0.16) : Color.secondary.opacity(0.14)),
+                        in: Capsule()
+                    )
                 }
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, metrics.toolbarHorizontalPadding)
         .padding(.vertical, 8)
     }
 
@@ -491,18 +634,6 @@ public struct CanvasToolbarView: View {
                     .tint(viewModel.tapeAutoRehideDelay == .off ? .secondary : .orange)
                     .controlSize(.small)
 
-                    if let onOpenSearch {
-                        Button(action: onOpenSearch) {
-                            Label("笔记内全文搜索 / 提取 PDF 文字", systemImage: "magnifyingglass")
-                        }
-                    }
-
-                    if let onExportPDF {
-                        Button(action: onExportPDF) {
-                            Label("导出为标准高清 PDF", systemImage: "square.and.arrow.up")
-                        }
-                    }
-
                     if let onOpenActiveRecall {
                         Button(action: onOpenActiveRecall) {
                             Label("进入闪卡自测", systemImage: "brain.head.profile")
@@ -554,11 +685,11 @@ public struct CanvasToolbarView: View {
         HStack(spacing: 12) {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(Color.red)
+                    .fill(recorder.isPaused ? Color.orange : Color.red)
                     .frame(width: 10, height: 10)
-                Text("同步录音中")
+                Text(recorder.isPaused ? "录音已暂停" : "同步录音中")
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(recorder.isPaused ? Color.orange : Color.red)
                 Text(AudioPlayerManager.formatTime(recorder.elapsedSeconds))
                     .font(.caption.monospacedDigit().weight(.semibold))
             }
@@ -568,7 +699,7 @@ public struct CanvasToolbarView: View {
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.secondary.opacity(0.2))
                     Capsule()
-                        .fill(Color.red.gradient)
+                        .fill((recorder.isPaused ? Color.orange : Color.red).gradient)
                         .frame(width: max(6, barGeo.size.width * CGFloat(recorder.normalizedMeterLevel)))
                 }
             }
@@ -590,6 +721,19 @@ public struct CanvasToolbarView: View {
                 .controlSize(.small)
             }
 
+            Button {
+                recorder.togglePauseResume()
+            } label: {
+                Label(
+                    recorder.isPaused ? "继续" : "暂停",
+                    systemImage: recorder.isPaused ? "play.fill" : "pause.fill"
+                )
+                .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(recorder.isPaused ? Color.accentColor : Color.orange)
+            .controlSize(.small)
+
             Button("取消") {
                 recorder.cancelRecording()
             }
@@ -608,7 +752,7 @@ public struct CanvasToolbarView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
-        .background(Color.red.opacity(0.08))
+        .background((recorder.isPaused ? Color.orange : Color.red).opacity(0.08))
     }
 
     // MARK: - Stage 6 Contextual Sub-Toolbars (#2 Laser, #4 Native Lasso, #15B OCR Pen)

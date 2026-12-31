@@ -1,10 +1,13 @@
 import SwiftUI
 import UIKit
 
-/// Side-by-side 2-page spread view (#13 双页并排阅读/分屏对比).
-/// Lets users view & compare two pages simultaneously — including pinning a PDF lecture slide
-/// on the left pane while writing across multiple notes pages on the right pane!
+/// Side-by-side 2-page spread view (#13 双页并排阅读/分屏对比),
+/// enhanced for all iPad sizes, External Displays, and foldable / dual-screen ("Apple Duo") form factors:
+/// - Automatically includes a center hinge/spine safe gutter so creases or dual-screen seams never slice content.
+/// - Gracefully switches to a vertical top/bottom split on compact Slide Over or narrow portrait widths.
 public struct TwoPageSpreadCanvasView: View {
+    @Environment(\.adaptiveMetrics) private var metrics
+
     public let pages: [NotePage]
     @Binding public var activePageID: UUID?
     public let viewModel: CanvasViewModel
@@ -75,85 +78,134 @@ public struct TwoPageSpreadCanvasView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            // Compact spread control header
-            HStack(spacing: 12) {
-                if let left = leftPage {
-                    HStack(spacing: 6) {
-                        Text("左侧：第 \(left.pageIndex + 1) 页")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(activeSide == .left ? Color.accentColor : .secondary)
+            spreadHeaderBar
+            Divider()
 
-                        Button {
-                            if pinnedLeftPageID == left.id {
-                                pinnedLeftPageID = nil
-                            } else {
-                                pinnedLeftPageID = left.id
-                            }
-                            HapticFeedbackEngine.shared.toolSelected()
-                        } label: {
-                            Label(
-                                pinnedLeftPageID == left.id ? "已固定参考页" : "固定左侧参考",
-                                systemImage: pinnedLeftPageID == left.id ? "pin.fill" : "pin"
-                            )
-                            .font(.caption2.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(pinnedLeftPageID == left.id ? .orange : .secondary)
-                        .controlSize(.mini)
-                    }
+            if metrics.shouldStackSpreadVertically {
+                // Compact Slide Over / narrow portrait fallback: top reference pane + bottom active writing canvas
+                VStack(spacing: 0) {
+                    spreadPane(page: leftPage, side: .left)
+                        .frame(maxHeight: .infinity)
+                    Divider()
+                    spreadPane(page: rightPage, side: .right)
+                        .frame(maxHeight: .infinity)
                 }
+            } else {
+                // Landscape / 11"-13" iPad / Apple Duo dual-screen spread with hinge-safe spine gutter
+                HStack(spacing: 0) {
+                    spreadPane(page: leftPage, side: .left)
+                    bookSpineHingeGutter(width: metrics.dualScreenHingeGutter)
+                    spreadPane(page: rightPage, side: .right)
+                }
+            }
+        }
+    }
 
-                Spacer()
+    private var spreadHeaderBar: some View {
+        HStack(spacing: metrics.tier == .compact ? 6 : 12) {
+            if let left = leftPage {
+                HStack(spacing: 6) {
+                    Text(metrics.shouldStackSpreadVertically ? "上：P\(left.pageIndex + 1)" : "左：第 \(left.pageIndex + 1) 页")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(activeSide == .left ? Color.accentColor : .secondary)
+                        .lineLimit(1)
 
-                HStack(spacing: 8) {
                     Button {
-                        shiftSpread(by: -1)
+                        if pinnedLeftPageID == left.id {
+                            pinnedLeftPageID = nil
+                        } else {
+                            pinnedLeftPageID = left.id
+                        }
+                        HapticFeedbackEngine.shared.toolSelected()
                     } label: {
+                        Label(
+                            metrics.usesCompactToolbarLabels
+                                ? (pinnedLeftPageID == left.id ? "已固定" : "固定")
+                                : (pinnedLeftPageID == left.id ? "已固定参考页" : "固定参考页"),
+                            systemImage: pinnedLeftPageID == left.id ? "pin.fill" : "pin"
+                        )
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(pinnedLeftPageID == left.id ? .orange : .secondary)
+                    .controlSize(.mini)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 6) {
+                Button {
+                    shiftSpread(by: -1)
+                } label: {
+                    if metrics.usesCompactToolbarLabels {
+                        Image(systemName: "chevron.left")
+                    } else {
                         Label("上一页", systemImage: "chevron.left")
                             .font(.caption.weight(.medium))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(activeIndex <= 0)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(activeIndex <= 0)
 
-                    Button {
-                        shiftSpread(by: 1)
-                    } label: {
+                Button {
+                    shiftSpread(by: 1)
+                } label: {
+                    if metrics.usesCompactToolbarLabels {
+                        Image(systemName: "chevron.right")
+                    } else {
                         Label("下一页", systemImage: "chevron.right")
                             .font(.caption.weight(.medium))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
                 }
-
-                Spacer()
-
-                if let right = rightPage {
-                    Text("右侧：第 \(right.pageIndex + 1) 页")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(activeSide == .right ? Color.accentColor : .secondary)
-                } else {
-                    Button(action: onAppendNewPage) {
-                        Label("右侧新建一页", systemImage: "plus")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
-                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-            .background(Color(uiColor: .secondarySystemGroupedBackground))
 
-            Divider()
+            Spacer(minLength: 4)
 
-            // Two equal side-by-side panes
-            HStack(spacing: 0) {
-                spreadPane(page: leftPage, side: .left)
-                Divider()
-                spreadPane(page: rightPage, side: .right)
+            if let right = rightPage {
+                Text(metrics.shouldStackSpreadVertically ? "下：P\(right.pageIndex + 1)" : "右：第 \(right.pageIndex + 1) 页")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(activeSide == .right ? Color.accentColor : .secondary)
+                    .lineLimit(1)
+            } else {
+                Button(action: onAppendNewPage) {
+                    Label(metrics.usesCompactToolbarLabels ? "新页" : "右侧新建一页", systemImage: "plus")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
             }
         }
+        .padding(.horizontal, metrics.toolbarHorizontalPadding)
+        .padding(.vertical, 6)
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+    }
+
+    /// Subtle tactile book-spine divider providing a safe seam margin for dual-screen / foldable Duo displays.
+    private func bookSpineHingeGutter(width: CGFloat) -> some View {
+        let resolved = max(4, width)
+        return ZStack {
+            LinearGradient(
+                colors: [
+                    Color.black.opacity(0.08),
+                    Color(uiColor: .systemGroupedBackground),
+                    Color.black.opacity(0.12),
+                    Color(uiColor: .systemGroupedBackground),
+                    Color.black.opacity(0.08)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            Rectangle()
+                .fill(Color.primary.opacity(0.10))
+                .frame(width: 1)
+        }
+        .frame(width: resolved)
+        .allowsHitTesting(false)
     }
 
     @ViewBuilder

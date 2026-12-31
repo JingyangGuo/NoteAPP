@@ -10,6 +10,7 @@ public struct ActiveRecallDeckSheet: View {
 
     public let notebook: Notebook
     public let onJumpToPage: (NotePage) -> Void
+    public let onlyDueCards: Bool
 
     @State private var recallStore = ActiveRecallStore.shared
     @State private var deckQueue: [NotePage] = []
@@ -18,13 +19,17 @@ public struct ActiveRecallDeckSheet: View {
     @State private var baseImageWithoutTapes: UIImage?
     @State private var sessionCounts: [RecallMasteryGrade: Int] = [:]
     @State private var isSessionFinished: Bool = false
+    @State private var sessionStartedAt: Date = Date()
+    @State private var lastScheduledHint: String? = nil
 
     public init(
         notebook: Notebook,
-        onJumpToPage: @escaping (NotePage) -> Void
+        onJumpToPage: @escaping (NotePage) -> Void,
+        onlyDueCards: Bool = false
     ) {
         self.notebook = notebook
         self.onJumpToPage = onJumpToPage
+        self.onlyDueCards = onlyDueCards
     }
 
     private var currentCardPage: NotePage? {
@@ -68,7 +73,7 @@ public struct ActiveRecallDeckSheet: View {
                 buildInitialDeck()
             }
         }
-        .frame(minWidth: 740, minHeight: 620)
+        .adaptiveSheetFrame(idealWidth: 740, idealHeight: 620)
     }
 
     // MARK: - Active Flashcard Study Stage
@@ -92,16 +97,35 @@ public struct ActiveRecallDeckSheet: View {
 
                 if let existingRecord = recallStore.record(for: page.id) {
                     Label(
-                        "上次：\(existingRecord.lastGrade.displayName)（第 \(existingRecord.reviewCount) 次）",
+                        "上次：\(existingRecord.lastGrade.displayName) · \(recallStore.nextReviewSummary(for: page.id))",
                         systemImage: existingRecord.lastGrade.symbolName
                     )
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(Color(hex: existingRecord.lastGrade.colorHex))
+                } else {
+                    Text("首次复习")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 10)
             .background(Color(uiColor: .secondarySystemGroupedBackground))
+
+            if let hint = lastScheduledHint {
+                HStack(spacing: 6) {
+                    Image(systemName: "calendar.badge.clock")
+                        .font(.caption2)
+                        .foregroundStyle(Color.accentColor)
+                    Text(hint)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 5)
+                .background(Color.accentColor.opacity(0.08))
+            }
 
             Divider()
 
@@ -265,10 +289,24 @@ public struct ActiveRecallDeckSheet: View {
             }
         }
 
-        deckQueue = prioritized.isEmpty ? allPages : prioritized
+        let baseDeck = prioritized.isEmpty ? allPages : prioritized
+        if onlyDueCards {
+            let dueOnly = baseDeck.filter { recallStore.isDue(pageID: $0.id) }
+            deckQueue = dueOnly.isEmpty ? baseDeck : dueOnly
+        } else {
+            // Sort due cards ahead of already-scheduled future cards
+            deckQueue = baseDeck.sorted { lhs, rhs in
+                let lDue = recallStore.isDue(pageID: lhs.id)
+                let rDue = recallStore.isDue(pageID: rhs.id)
+                if lDue != rDue { return lDue }
+                return lhs.pageIndex < rhs.pageIndex
+            }
+        }
         currentIndex = 0
         sessionCounts = [:]
         isSessionFinished = false
+        sessionStartedAt = Date()
+        lastScheduledHint = nil
         loadCurrentCardData()
     }
 
@@ -299,8 +337,12 @@ public struct ActiveRecallDeckSheet: View {
     }
 
     private func submitGrade(_ grade: RecallMasteryGrade, for page: NotePage) {
-        recallStore.submitGrade(grade, for: page.id)
+        let updated = recallStore.submitGrade(grade, for: page.id)
         sessionCounts[grade, default: 0] += 1
+        let intervalDays = updated.intervalDays ?? 0
+        lastScheduledHint = intervalDays <= 0
+            ? "「\(page.displayTitle)」已安排在本轮末尾再次巩固"
+            : "「\(page.displayTitle)」下次间隔复习：\(intervalDays) 天后"
         HapticFeedbackEngine.shared.toolSelected()
 
         // Spaced repetition: forgotten cards get re-queued cleanly at the end of this session!
@@ -313,6 +355,12 @@ public struct ActiveRecallDeckSheet: View {
             loadCurrentCardData()
         } else {
             isSessionFinished = true
+            let elapsedMinutes = max(1, Int(round(Date().timeIntervalSince(sessionStartedAt) / 60.0)))
+            StudyFocusStore.shared.logActiveRecallSession(
+                durationMinutes: elapsedMinutes,
+                notebookID: notebook.id,
+                notebookTitle: notebook.title
+            )
         }
     }
 }

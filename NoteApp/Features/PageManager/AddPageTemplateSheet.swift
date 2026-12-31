@@ -253,7 +253,7 @@ public struct AddPageTemplateSheet: View {
                 }
             }
         }
-        .frame(minWidth: 680, minHeight: 540)
+        .adaptiveSheetFrame(idealWidth: 680, idealHeight: 540)
     }
 
     private func commitAction() {

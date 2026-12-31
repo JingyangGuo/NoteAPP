@@ -36,6 +36,12 @@ public final class NotePage {
     public var tagsCSV: String = ""
     /// Offline Vision OCR recognized handwriting text index for instant search.
     public var recognizedTextIndex: String = ""
+    /// Custom bookmark title / outline heading (lightweight-migration safe default).
+    public var bookmarkLabel: String = ""
+    /// Custom bookmark ribbon color hex (lightweight-migration safe default).
+    public var bookmarkColorHex: String = "#F59E0B"
+    /// Timestamp when this page was bookmarked.
+    public var bookmarkedAt: Date? = nil
 
     public var notebook: Notebook?
 
@@ -121,5 +127,39 @@ public final class NotePage {
     public var displayTitle: String {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "第 \(pageIndex + 1) 页" : trimmed
+    }
+
+    public var resolvedBookmarkTitle: String {
+        let label = bookmarkLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return label.isEmpty ? displayTitle : label
+    }
+
+    public var effectiveBookmarkColorHex: String {
+        let trimmed = bookmarkColorHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? BookmarkColorPreset.amber.hex : trimmed
+    }
+}
+
+/// Curated bookmark ribbon colors used in Canvas toolbar, Page Sidebar, Bookmarks Outline, and Library global bookmarks.
+public enum BookmarkColorPreset: String, CaseIterable, Identifiable, Sendable {
+    case amber = "#F59E0B"
+    case crimson = "#EF4444"
+    case azure = "#2563EB"
+    case emerald = "#10B981"
+    case violet = "#8B5CF6"
+    case slate = "#475569"
+
+    public var id: String { rawValue }
+    public var hex: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .amber: return "重点橙"
+        case .crimson: return "错题红"
+        case .azure: return "知识蓝"
+        case .emerald: return "掌握绿"
+        case .violet: return "灵感紫"
+        case .slate: return "归档灰"
+        }
     }
 }

@@ -11,6 +11,7 @@ public struct BackupSettingsSheet: View {
     @State private var manager = CloudBackupManager.shared
     @State private var isPickingFolder: Bool = false
     @State private var snapshotPendingRestore: BackupSnapshotInfo?
+    @State private var snapshotPendingDelete: BackupSnapshotInfo?
     @State private var errorMessage: String?
 
     public init() {}
@@ -97,17 +98,33 @@ public struct BackupSettingsSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(snapshot.createdAt.formatted(date: .abbreviated, time: .shortened))
                                         .font(.subheadline.weight(.semibold))
-                                    Text("\(snapshot.notebookCount) 本笔记本 · \(snapshot.pageCount) 页（\(snapshot.displayName)）")
+                                    Text("\(snapshot.notebookCount) 本笔记本 · \(snapshot.pageCount) 页 · \(snapshot.formattedSize)")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Button("恢复此快照") {
+                                Button("恢复") {
                                     snapshotPendingRestore = snapshot
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .disabled(manager.isBusy)
+
+                                Button(role: .destructive) {
+                                    snapshotPendingDelete = snapshot
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(manager.isBusy)
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    snapshotPendingDelete = snapshot
+                                } label: {
+                                    Label("删除快照", systemImage: "trash")
+                                }
                             }
                         }
                     }
@@ -166,6 +183,27 @@ public struct BackupSettingsSheet: View {
                 Text("将使用 \(snapshot.createdAt.formatted(date: .abbreviated, time: .shortened)) 的备份（\(snapshot.notebookCount) 本笔记、\(snapshot.pageCount) 页）恢复当前设备数据。")
             }
             .alert(
+                "删除历史备份快照？",
+                isPresented: Binding(
+                    get: { snapshotPendingDelete != nil },
+                    set: { if !$0 { snapshotPendingDelete = nil } }
+                ),
+                presenting: snapshotPendingDelete
+            ) { snapshot in
+                Button("取消", role: .cancel) { snapshotPendingDelete = nil }
+                Button("永久删除", role: .destructive) {
+                    do {
+                        try manager.deleteSnapshot(snapshot)
+                        HapticFeedbackEngine.shared.toolSelected()
+                    } catch {
+                        errorMessage = "删除快照失败：\(error.localizedDescription)"
+                    }
+                    snapshotPendingDelete = nil
+                }
+            } message: { snapshot in
+                Text("将删除 \(snapshot.displayName)（占用 \(snapshot.formattedSize)），释放存储空间，不影响当前本地笔记。")
+            }
+            .alert(
                 "操作提示",
                 isPresented: Binding(
                     get: { errorMessage != nil },
@@ -177,6 +215,6 @@ public struct BackupSettingsSheet: View {
                 Text(errorMessage ?? "")
             }
         }
-        .frame(minWidth: 580, minHeight: 520)
+        .adaptiveSheetFrame(idealWidth: 580, idealHeight: 520)
     }
 }

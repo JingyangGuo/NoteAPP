@@ -16,6 +16,8 @@ public final class HybridCanvasContainerView: UIView {
     /// Finger-only swipe callbacks for hand-pencil coordination (flip page / auto-add page on last page).
     public var onSwipeNextPage: (() -> Void)?
     public var onSwipePreviousPage: (() -> Void)?
+    /// Invoked when a PDF document is dropped onto the canvas via iPadOS Drag & Drop.
+    public var onDropPDFURL: ((URL) -> Void)?
 
     // MARK: - Nested Layer Hierarchy
 
@@ -25,18 +27,30 @@ public final class HybridCanvasContainerView: UIView {
     private let searchHighlightLayer = CAShapeLayer()
     private let pkCanvasView = PKCanvasView()
     public let interactiveOverlayView = InteractiveOverlayView()
+    private let zoomTargetReticleView = ZoomTargetReticleView()
     private let tapeDrawingOverlay = StudyTapeDrawingOverlayView()
     private let laserPointerOverlay = LaserPointerOverlayView()
     private let scribbleToTextOverlay = ScribbleToTextOverlayView()
 
-    // Floating Apple Pencil Pro hardware chrome (lives in viewport coordinates above scrollView)
+    // Floating Apple Pencil Pro hardware chrome, Drag & Drop reticle, and Zoom Writing Window (viewport space)
+    private let zoomWritingWindowView = ZoomWritingWindowView()
+    private let dropTargetIndicatorView = CanvasDropTargetIndicatorView()
+    private let dropCoordinator = CanvasDropCoordinator()
     private let radialPaletteView = RadialToolPaletteView()
     private let pencilController = PencilProInteractionController()
+
+    // Procreate / GoodNotes muscle-memory multi-touch Undo / Redo gestures (direct finger taps only)
+    private lazy var twoFingerTapUndo = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerUndoTap(_:)))
+    private lazy var threeFingerTapRedo = UITapGestureRecognizer(target: self, action: #selector(handleThreeFingerRedoTap(_:)))
 
     // GoodNotes-style edge-pull page-turn indicator pill & state (replaces overly sensitive UISwipeGestureRecognizer)
     private let pagePullIndicatorView = EdgePagePullIndicatorView()
     private var armedEdgePullDirection: PageFlipDirection?
     private var didFireEdgePullHaptic: Bool = false
+    private var lastPullIndicatorTitle: String = ""
+    private var lastPullIndicatorDirection: PageFlipDirection?
+    private var lastPullIndicatorArmed: Bool = false
+    private var isHidingPullIndicator: Bool = false
 
     // Draw & Hold stillness detector (concurrent non-cancelling gesture on PKCanvasView)
     private lazy var shapeHoldTracker = UIPanGestureRecognizer(target: self, action: #selector(handleShapeHoldTracking(_:)))
@@ -58,9 +72,11 @@ public final class HybridCanvasContainerView: UIView {
     private var lastAppliedFavoriteToken: UUID?
     private var lastAppliedInkCommandToken: UUID?
     private var lastAppliedFitToken: UUID?
+    private var lastAppliedZoomStepToken: UUID?
     private var lastAppliedInkUndoToken: UUID?
     private var lastAppliedInkRedoToken: UUID?
     private var isProgrammaticallyUpdatingDrawing: Bool = false
+    private var isZoomWindowVisible: Bool = false
     private var previousNonEraserTool: PKTool = PKInkingTool(.pen, color: UIColor(hex: "#1D2433"), width: 4.0)
     private var hasPerformedInitialFit: Bool = false
     private var lastFitZoomScale: CGFloat = 1.0
@@ -147,6 +163,12 @@ public final class HybridCanvasContainerView: UIView {
         interactiveOverlayView.delegate = self
         pageContentView.addSubview(interactiveOverlayView)
 
+        // 2c-bis. Draggable blue target reticle for GoodNotes-style Magnified Writing Window
+        zoomTargetReticleView.onTargetOriginDragged = { [weak self] newOrigin in
+            self?.zoomWritingWindowView.setTargetOriginFromReticle(newOrigin)
+        }
+        pageContentView.addSubview(zoomTargetReticleView)
+
         // 2d. Dedicated live Study Tape drawing surface (only enabled in .studyTape mode)
         tapeDrawingOverlay.isUserInteractionEnabled = false
         tapeDrawingOverlay.onFinishTapeStroke = { [weak self] points in
@@ -201,9 +223,28 @@ public final class HybridCanvasContainerView: UIView {
         shapeHoldTracker.delegate = self
         pkCanvasView.addGestureRecognizer(shapeHoldTracker)
 
-        // 3. Viewport-space Edge-Pull Page Turn Indicator & Apple Pencil Pro Radial Squeeze Palette
+        // 3. Viewport-space Edge-Pull Indicator, Magnified Writing Window, Drag & Drop Reticle, and Radial Squeeze Palette
         pagePullIndicatorView.isHidden = true
         addSubview(pagePullIndicatorView)
+
+        zoomWritingWindowView.isHidden = true
+        zoomWritingWindowView.onDrawingCommitted = { [weak self] updatedDrawing in
+            guard let self, let vm = self.viewModel else { return }
+            self.applyProgrammaticDrawingWithUndo(updatedDrawing, vm: vm, syncZoomWindow: false)
+        }
+        zoomWritingWindowView.onTargetRectChanged = { [weak self] rect, showsAutoAdvance in
+            guard let self else { return }
+            self.zoomTargetReticleView.update(targetRect: rect, showsAutoAdvanceShade: showsAutoAdvance)
+            self.ensureZoomTargetVisibleAboveZoomWindow(rect)
+        }
+        zoomWritingWindowView.onRequestClose = { [weak self] in
+            guard let self, let vm = self.viewModel else { return }
+            vm.isZoomWindowActive = false
+            self.syncZoomWindowVisibility(from: vm, animated: true)
+        }
+        addSubview(zoomWritingWindowView)
+
+        addSubview(dropTargetIndicatorView)
         addSubview(radialPaletteView)
 
         radialPaletteView.onSelectAction = { [weak self] action in
@@ -213,9 +254,95 @@ public final class HybridCanvasContainerView: UIView {
             self.syncModeAndToolPicker(from: vm)
         }
 
-        // Attach PencilKit ToolPicker observers
+        // 2-finger tap Undo / 3-finger tap Redo (direct finger touches only — zero Pencil conflict)
+        twoFingerTapUndo.numberOfTouchesRequired = 2
+        twoFingerTapUndo.numberOfTapsRequired = 1
+        twoFingerTapUndo.cancelsTouchesInView = false
+        twoFingerTapUndo.delaysTouchesBegan = false
+        twoFingerTapUndo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        twoFingerTapUndo.delegate = self
+
+        threeFingerTapRedo.numberOfTouchesRequired = 3
+        threeFingerTapRedo.numberOfTapsRequired = 1
+        threeFingerTapRedo.cancelsTouchesInView = false
+        threeFingerTapRedo.delaysTouchesBegan = false
+        threeFingerTapRedo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        threeFingerTapRedo.delegate = self
+
+        twoFingerTapUndo.require(toFail: threeFingerTapRedo)
+        addGestureRecognizer(twoFingerTapUndo)
+        addGestureRecognizer(threeFingerTapRedo)
+
+        setupDropInteraction()
+
+        // Attach PencilKit ToolPicker observers (both main canvas and zoom window mirror native tool changes)
         toolPicker.addObserver(pkCanvasView)
+        toolPicker.addObserver(zoomWritingWindowView.canvasView)
         toolPicker.addObserver(self)
+    }
+
+    private func setupDropInteraction() {
+        dropCoordinator.convertViewportPointToPage = { [weak self] viewportPoint in
+            guard let self else { return viewportPoint }
+            let raw = self.convert(viewportPoint, to: self.pageContentView)
+            let clampedX = max(48, min(max(48, self.loadedPageSize.width - 48), raw.x))
+            let clampedY = max(48, min(max(48, self.loadedPageSize.height - 48), raw.y))
+            return CGPoint(x: clampedX, y: clampedY)
+        }
+        dropCoordinator.onHoverLocationChanged = { [weak self] viewportPoint in
+            self?.dropTargetIndicatorView.update(location: viewportPoint)
+        }
+        dropCoordinator.onDropImage = { [weak self] image, pagePoint in
+            guard let self, let vm = self.viewModel,
+                  let pageID = vm.pageID, let notebookID = vm.notebookID else { return }
+            if let fileName = try? NoteStorageManager.shared.saveImage(
+                image,
+                compressionQuality: 0.90,
+                preserveAlpha: true,
+                for: pageID,
+                in: notebookID
+            ) {
+                vm.addImageElement(mediaFileName: fileName, naturalSize: image.size, center: pagePoint)
+                let ptInSelf = self.pageContentView.convert(pagePoint, to: self)
+                HapticFeedbackEngine.shared.tapePathCompleted(at: ptInSelf)
+                vm.onToastMessage?("已拖放插入图片")
+            }
+        }
+        dropCoordinator.onDropText = { [weak self] text, pagePoint in
+            guard let self, let vm = self.viewModel else { return }
+            var created = vm.createRichTextElement(at: pagePoint, initialText: text)
+            let measured = created.decodedAttributedString().boundingRect(
+                with: CGSize(width: 300, height: 480),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                context: nil
+            )
+            let desiredW = max(180, min(360, ceil(measured.width) + 36))
+            let desiredH = max(64, min(420, ceil(measured.height) + 32))
+            created.transform.size = CodableSize(width: Double(desiredW), height: Double(desiredH))
+            vm.commitOverlayMutation(recordUndo: false) { state in
+                if let idx = state.textElements.firstIndex(where: { $0.id == created.id }) {
+                    state.textElements[idx] = created
+                }
+            }
+            vm.editingRichTextID = nil
+            vm.selectedElementID = created.id
+            let ptInSelf = self.pageContentView.convert(pagePoint, to: self)
+            HapticFeedbackEngine.shared.tapePathCompleted(at: ptInSelf)
+            vm.onToastMessage?("已拖放插入文本卡片")
+        }
+        dropCoordinator.onDropURL = { [weak self] url, title, pagePoint in
+            guard let self, let vm = self.viewModel else { return }
+            _ = vm.createRichTextWithHyperlink(at: pagePoint, url: url, title: title)
+            let ptInSelf = self.pageContentView.convert(pagePoint, to: self)
+            HapticFeedbackEngine.shared.tapePathCompleted(at: ptInSelf)
+            vm.onToastMessage?("已拖放插入可点击链接")
+        }
+        dropCoordinator.onDropPDFFileURL = { [weak self] tempURL in
+            guard let self else { return }
+            HapticFeedbackEngine.shared.tapePathCompleted(at: CGPoint(x: self.bounds.midX, y: self.bounds.midY))
+            self.onDropPDFURL?(tempURL)
+        }
+        addInteraction(UIDropInteraction(delegate: dropCoordinator))
     }
 
     private func setupPencilProHardware() {
@@ -238,16 +365,32 @@ public final class HybridCanvasContainerView: UIView {
 
     public override func layoutSubviews() {
         super.layoutSubviews()
-        outerScrollView.frame = bounds
-        radialPaletteView.frame = bounds
 
-        if bounds.size != lastBoundsSize && bounds.width > 100 && bounds.height > 100 {
+        // CRITICAL: Only reposition outerScrollView when container bounds actually change,
+        // and use bounds+center (never .frame) so active 3D layer transforms or scroll rubber-banding
+        // NEVER trigger a 120Hz layoutSubviews -> scrollViewDidScroll jitter loop!
+        if bounds.size != lastBoundsSize && bounds.width > 10 && bounds.height > 10 {
+            let previousWidth = lastBoundsSize.width
             lastBoundsSize = bounds.size
-            if !hasPerformedInitialFit {
-                fitPageToViewportWidth(animated: false)
-                hasPerformedInitialFit = true
-            } else {
-                centerPageContentIfNeeded()
+            // Preserve outerScrollView.bounds.origin (contentOffset) so toggling sidebar while zoomed never jumps to top-left!
+            let viewportBounds = CGRect(origin: outerScrollView.bounds.origin, size: bounds.size)
+            let viewportCenter = CGPoint(x: bounds.midX, y: bounds.midY)
+
+            outerScrollView.bounds = viewportBounds
+            outerScrollView.center = viewportCenter
+            radialPaletteView.frame = bounds
+            layoutZoomWindowFrame()
+
+            if bounds.width > 100 && bounds.height > 100 {
+                let widthDelta = abs(bounds.width - previousWidth)
+                let wasNearFitWidth = abs(outerScrollView.zoomScale - lastFitZoomScale) <= 0.12
+                if !hasPerformedInitialFit || (previousWidth > 100 && widthDelta > 48 && wasNearFitWidth) {
+                    // Smoothly re-fit page across Split View resize, Stage Manager drag, rotation, or Duo fold/unfold
+                    fitPageToViewportWidth(animated: false)
+                    hasPerformedInitialFit = true
+                } else {
+                    centerPageContentIfNeeded()
+                }
             }
         }
     }
@@ -329,6 +472,23 @@ public final class HybridCanvasContainerView: UIView {
         let isDarkPaper = page.paperColor.isDark && !page.hasPDFBackground
         pkCanvasView.overrideUserInterfaceStyle = isDarkPaper ? .dark : .light
 
+        // Keep Magnified Writing Window synchronized with paper, PDF, drawing, and input polarity
+        zoomWritingWindowView.configurePage(
+            size: page.pageSize,
+            template: page.paperTemplate,
+            paperColor: page.paperColor,
+            customTemplateID: page.customTemplateID,
+            pdfDocument: paperBackgroundView.pdfDocument,
+            pdfPageIndex: paperBackgroundView.pdfPageIndex,
+            resetTargetOrigin: pageChanged
+        )
+        zoomWritingWindowView.syncInputPolicy(allowsFingerDrawing: viewModel.allowsFingerDrawing, isDarkPaper: isDarkPaper)
+        if pageChanged {
+            zoomWritingWindowView.syncDrawing(pkCanvasView.drawing)
+        }
+        zoomWritingWindowView.syncTool(pkCanvasView.tool)
+        syncZoomWindowVisibility(from: viewModel, animated: !pageChanged)
+
         // 3. Sync Top Interactive Overlay & Audio UI
         interactiveOverlayView.interactionMode = viewModel.interactionMode
         interactiveOverlayView.editingRichTextID = viewModel.editingRichTextID
@@ -366,9 +526,13 @@ public final class HybridCanvasContainerView: UIView {
             lastAppliedFitToken = viewModel.fitToWidthRequestToken
             fitPageToViewportWidth(animated: true)
         }
+        executeZoomStepRequestIfNeeded(from: viewModel)
 
-        // Avoid touching scrollView / gesture properties while the user is actively pinching or panning!
-        if !outerScrollView.isZooming && !outerScrollView.isZoomBouncing {
+        // Avoid touching scrollView / gesture properties while the user is actively pinching, panning, or decelerating!
+        if !outerScrollView.isZooming
+            && !outerScrollView.isZoomBouncing
+            && !outerScrollView.isDragging
+            && !outerScrollView.isDecelerating {
             syncModeAndToolPicker(from: viewModel)
         }
         syncSearchHighlightRects(from: viewModel, pageID: page.id)
@@ -407,6 +571,7 @@ public final class HybridCanvasContainerView: UIView {
         paperBackgroundView.frame = rect
         pkCanvasView.frame = rect
         interactiveOverlayView.frame = rect
+        zoomTargetReticleView.frame = rect
         tapeDrawingOverlay.frame = rect
         laserPointerOverlay.frame = rect
         scribbleToTextOverlay.frame = rect
@@ -418,7 +583,8 @@ public final class HybridCanvasContainerView: UIView {
 
     public func fitPageToViewportWidth(animated: Bool) {
         guard bounds.width > 120, loadedPageSize.width > 1 else { return }
-        let horizontalPadding: CGFloat = 56
+        // Match horizontalPadding (72 = 36*2) to insetX so there is zero horizontal wobble at fit-width.
+        let horizontalPadding: CGFloat = 72
         let targetScale = (bounds.width - horizontalPadding) / loadedPageSize.width
         let clamped = max(outerScrollView.minimumZoomScale, min(1.35, targetScale))
         lastFitZoomScale = clamped
@@ -427,12 +593,24 @@ public final class HybridCanvasContainerView: UIView {
             UIView.animate(withDuration: 0.28, delay: 0, options: [.curveEaseInOut]) {
                 self.outerScrollView.zoomScale = clamped
                 self.centerPageContentIfNeeded()
+                self.outerScrollView.contentOffset = CGPoint(
+                    x: -self.outerScrollView.contentInset.left,
+                    y: -self.outerScrollView.contentInset.top
+                )
             } completion: { _ in
                 self.applyHighResolutionScale(for: clamped)
             }
         } else {
             outerScrollView.zoomScale = clamped
             centerPageContentIfNeeded()
+            // Use setContentOffset(_:animated:false) to cleanly cancel any residual scroll/bounce momentum
+            outerScrollView.setContentOffset(
+                CGPoint(
+                    x: -outerScrollView.contentInset.left,
+                    y: -outerScrollView.contentInset.top
+                ),
+                animated: false
+            )
             applyHighResolutionScale(for: clamped)
         }
         viewModel?.currentZoomScale = clamped
@@ -445,7 +623,8 @@ public final class HybridCanvasContainerView: UIView {
 
         let insetX = max(36, (scrollSize.width - contentW) * 0.5)
         let insetY = max(48, (scrollSize.height - contentH) * 0.5)
-        let targetInset = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY + 80, right: insetX)
+        let extraBottom: CGFloat = isZoomWindowVisible ? (zoomWindowHeight() + 48) : 80
+        let targetInset = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY + extraBottom, right: insetX)
         let current = outerScrollView.contentInset
         if abs(current.top - targetInset.top) > 0.5
             || abs(current.left - targetInset.left) > 0.5
@@ -504,15 +683,31 @@ public final class HybridCanvasContainerView: UIView {
         // Always keep PKCanvasView's internal pinch/pan disabled so outerScrollView owns 2-finger zoom
         disableInternalPKScrollAndPinchGestures()
 
-        // Route pan/pinch cleanly (ONLY mutate gesture properties when changed, never aborting active zoom!)
+        // Sync native PencilKit precision ruler (angle readout + straight-edge snapping)
+        let desiredRuler = isHandwriting && vm.isRulerActive
+        if pkCanvasView.isRulerActive != desiredRuler {
+            pkCanvasView.isRulerActive = desiredRuler
+        }
+
+        // Gate Draw & Hold touch types with allowsFingerDrawing
+        let allowedHoldTypes: [NSNumber] = vm.allowsFingerDrawing
+            ? [NSNumber(value: UITouch.TouchType.pencil.rawValue), NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            : [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        if shapeHoldTracker.allowedTouchTypes != allowedHoldTypes {
+            shapeHoldTracker.allowedTouchTypes = allowedHoldTypes
+        }
+
+        // Route pan/pinch cleanly (respecting Zoom Lock / Palm Guard without aborting active zoom!)
         let isManipulatingSelectedObject = ((vm.interactionMode == .objectSelect || vm.interactionMode == .richText) && vm.selectedElementID != nil)
-        let shouldEnableOuterPinch = !isManipulatingSelectedObject
+        let shouldEnableOuterPinch = !isManipulatingSelectedObject && !vm.isZoomLocked
         if let outerPinch = outerScrollView.pinchGestureRecognizer, outerPinch.isEnabled != shouldEnableOuterPinch {
             outerPinch.isEnabled = shouldEnableOuterPinch
         }
 
         let desiredMinTouches: Int
-        if isReview {
+        if vm.isZoomLocked {
+            desiredMinTouches = 2
+        } else if isReview {
             desiredMinTouches = 1
         } else if isHandwriting || isTape || isOCRPen {
             desiredMinTouches = vm.allowsFingerDrawing ? 2 : 1
@@ -563,6 +758,7 @@ public final class HybridCanvasContainerView: UIView {
         case .studyTape, .richText, .objectSelect, .undo:
             break
         }
+        zoomWritingWindowView.syncTool(pkCanvasView.tool)
     }
 
     private func executeFavoritePenRequestIfNeeded(from vm: CanvasViewModel) {
@@ -571,6 +767,147 @@ public final class HybridCanvasContainerView: UIView {
         let tool = req.preset.makePKTool()
         previousNonEraserTool = tool
         pkCanvasView.tool = tool
+        zoomWritingWindowView.syncTool(tool)
+    }
+
+    private func executeZoomStepRequestIfNeeded(from vm: CanvasViewModel) {
+        guard let req = vm.pendingZoomStepRequest, req.token != lastAppliedZoomStepToken else { return }
+        lastAppliedZoomStepToken = req.token
+        let nextScale = max(
+            outerScrollView.minimumZoomScale,
+            min(outerScrollView.maximumZoomScale, outerScrollView.zoomScale * req.factor)
+        )
+        outerScrollView.setZoomScale(nextScale, animated: true)
+        vm.currentZoomScale = nextScale
+        applyHighResolutionScale(for: nextScale)
+    }
+
+    // MARK: - Magnified Writing Window Layout & Visibility
+
+    private func zoomWindowHeight() -> CGFloat {
+        min(272, max(196, round(bounds.height * 0.31)))
+    }
+
+    private func layoutZoomWindowFrame() {
+        guard bounds.width > 120 && bounds.height > 240 else { return }
+        let h = zoomWindowHeight()
+        let y = isZoomWindowVisible ? (bounds.height - h) : bounds.height
+        zoomWritingWindowView.frame = CGRect(x: 0, y: y, width: bounds.width, height: h)
+    }
+
+    private func syncZoomWindowVisibility(from vm: CanvasViewModel, animated: Bool) {
+        let shouldShow = vm.isZoomWindowActive && vm.interactionMode == .handwriting && vm.editingRichTextID == nil
+        guard shouldShow != isZoomWindowVisible else { return }
+        isZoomWindowVisible = shouldShow
+
+        if shouldShow {
+            zoomWritingWindowView.syncDrawing(pkCanvasView.drawing)
+            zoomWritingWindowView.syncTool(pkCanvasView.tool)
+            zoomTargetReticleView.update(
+                targetRect: zoomWritingWindowView.targetRect,
+                showsAutoAdvanceShade: zoomWritingWindowView.isAutoAdvanceEnabled
+            )
+            zoomTargetReticleView.isHidden = false
+            zoomWritingWindowView.isHidden = false
+
+            let h = zoomWindowHeight()
+            zoomWritingWindowView.frame = CGRect(x: 0, y: bounds.height, width: bounds.width, height: h)
+            centerPageContentIfNeeded()
+
+            if animated {
+                UIView.animate(
+                    withDuration: 0.28,
+                    delay: 0,
+                    usingSpringWithDamping: 0.86,
+                    initialSpringVelocity: 0.4,
+                    options: [.beginFromCurrentState, .allowUserInteraction]
+                ) {
+                    self.layoutZoomWindowFrame()
+                } completion: { _ in
+                    self.ensureZoomTargetVisibleAboveZoomWindow(self.zoomWritingWindowView.targetRect)
+                }
+            } else {
+                layoutZoomWindowFrame()
+                ensureZoomTargetVisibleAboveZoomWindow(zoomWritingWindowView.targetRect)
+            }
+        } else {
+            zoomWritingWindowView.cancelAutoAdvanceTimer()
+            zoomTargetReticleView.isHidden = true
+            centerPageContentIfNeeded()
+
+            if animated {
+                UIView.animate(
+                    withDuration: 0.22,
+                    delay: 0,
+                    options: [.curveEaseIn, .beginFromCurrentState]
+                ) {
+                    self.layoutZoomWindowFrame()
+                } completion: { _ in
+                    if !self.isZoomWindowVisible {
+                        self.zoomWritingWindowView.isHidden = true
+                    }
+                }
+            } else {
+                layoutZoomWindowFrame()
+                zoomWritingWindowView.isHidden = true
+            }
+        }
+    }
+
+    private func ensureZoomTargetVisibleAboveZoomWindow(_ targetRectInPage: CGRect) {
+        guard isZoomWindowVisible, bounds.height > 260 else { return }
+        let rectInScroll = pageContentView.convert(targetRectInPage, to: outerScrollView)
+        let visibleTop = outerScrollView.contentOffset.y + 18
+        let visibleBottom = outerScrollView.contentOffset.y + outerScrollView.bounds.height - zoomWindowHeight() - 24
+        guard visibleBottom > visibleTop + 20 else { return }
+
+        var desiredOffsetY = outerScrollView.contentOffset.y
+        if rectInScroll.maxY > visibleBottom {
+            desiredOffsetY += (rectInScroll.maxY - visibleBottom)
+        } else if rectInScroll.minY < visibleTop {
+            desiredOffsetY -= (visibleTop - rectInScroll.minY)
+        } else {
+            return
+        }
+
+        let minY = -outerScrollView.contentInset.top
+        let maxY = max(minY, outerScrollView.contentSize.height - outerScrollView.bounds.height + outerScrollView.contentInset.bottom)
+        let clampedY = max(minY, min(maxY, desiredOffsetY))
+        outerScrollView.setContentOffset(CGPoint(x: outerScrollView.contentOffset.x, y: clampedY), animated: true)
+    }
+
+    // MARK: - Multi-Touch Undo / Redo (2-Finger Tap / 3-Finger Tap)
+
+    @objc private func handleTwoFingerUndoTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended,
+              let vm = viewModel,
+              vm.editingRichTextID == nil,
+              !radialPaletteView.isPresented,
+              !outerScrollView.isZooming,
+              !outerScrollView.isDragging,
+              !outerScrollView.isDecelerating,
+              vm.canUndo else { return }
+
+        vm.performUndo()
+        executeUndoRedoRequestsIfNeeded(from: vm)
+        HapticFeedbackEngine.shared.toolSelected(at: recognizer.location(in: self))
+        vm.onToastMessage?("双指撤销")
+    }
+
+    @objc private func handleThreeFingerRedoTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended,
+              let vm = viewModel,
+              vm.editingRichTextID == nil,
+              !radialPaletteView.isPresented,
+              !outerScrollView.isZooming,
+              !outerScrollView.isDragging,
+              !outerScrollView.isDecelerating,
+              vm.canRedo else { return }
+
+        vm.performRedo()
+        executeUndoRedoRequestsIfNeeded(from: vm)
+        HapticFeedbackEngine.shared.toolSelected(at: recognizer.location(in: self))
+        vm.onToastMessage?("三指重做")
     }
 
     private func play3DPageFlipAnimation(direction: PageFlipDirection, outgoingSnapshot: UIView?) {
@@ -586,7 +923,7 @@ public final class HybridCanvasContainerView: UIView {
         perspective.m34 = -1.0 / 1200.0
 
         if let snapshot = outgoingSnapshot {
-            snapshot.frame = outerScrollView.frame
+            snapshot.frame = CGRect(origin: .zero, size: bounds.size)
             snapshot.isUserInteractionEnabled = false
             snapshot.layer.shadowColor = UIColor.black.cgColor
             snapshot.layer.shadowOpacity = 0.28
@@ -764,11 +1101,18 @@ public final class HybridCanvasContainerView: UIView {
             guard !pkCanvasView.drawing.strokes.isEmpty else { return }
             let targetColor = UIColor(hex: colorHex)
             let updatedStrokes: [PKStroke] = pkCanvasView.drawing.strokes.map { stroke in
-                let newInk = PKInk(stroke.ink.inkType, color: targetColor)
+                let originalAlpha = stroke.ink.color.cgColor.alpha
+                let recolored: UIColor
+                if stroke.ink.inkType == .marker {
+                    recolored = targetColor.withAlphaComponent(min(0.75, max(0.35, originalAlpha)))
+                } else {
+                    recolored = targetColor.withAlphaComponent(max(0.15, originalAlpha))
+                }
+                let newInk = PKInk(stroke.ink.inkType, color: recolored)
                 return PKStroke(ink: newInk, path: stroke.path, transform: stroke.transform, mask: stroke.mask)
             }
             applyProgrammaticDrawingWithUndo(PKDrawing(strokes: updatedStrokes), vm: vm)
-            vm.onToastMessage?("已将当前页笔迹一键改色")
+            vm.onToastMessage?("已将当前页笔迹一键改色（保留荧光笔透明度）")
             HapticFeedbackEngine.shared.toolSelected()
 
         case .snapLastStrokeToShape:
@@ -776,29 +1120,46 @@ public final class HybridCanvasContainerView: UIView {
         }
     }
 
-    private func applyProgrammaticDrawingWithUndo(_ newDrawing: PKDrawing, vm: CanvasViewModel) {
+    /// Applies a programmatic `PKDrawing` mutation with full recursive Undo & Redo registration.
+    private func applyProgrammaticDrawingWithUndo(
+        _ newDrawing: PKDrawing,
+        vm: CanvasViewModel,
+        syncZoomWindow: Bool = true
+    ) {
         let previousDrawing = pkCanvasView.drawing
-        pkCanvasView.undoManager?.registerUndo(withTarget: pkCanvasView) { [weak self] canvas in
-            guard let self else { return }
-            self.isProgrammaticallyUpdatingDrawing = true
-            canvas.drawing = previousDrawing
-            self.isProgrammaticallyUpdatingDrawing = false
-            vm.handleInkDrawingChanged(
-                previousDrawing,
-                canUndo: canvas.undoManager?.canUndo ?? false,
-                canRedo: canvas.undoManager?.canRedo ?? false,
-                recordUndoEntry: false
-            )
-        }
+        registerDrawingUndo(from: previousDrawing, to: newDrawing, vm: vm)
+
         isProgrammaticallyUpdatingDrawing = true
         pkCanvasView.drawing = newDrawing
         isProgrammaticallyUpdatingDrawing = false
+        if syncZoomWindow && isZoomWindowVisible {
+            zoomWritingWindowView.syncDrawing(newDrawing)
+        }
         vm.handleInkDrawingChanged(
             newDrawing,
             canUndo: pkCanvasView.undoManager?.canUndo ?? false,
             canRedo: pkCanvasView.undoManager?.canRedo ?? false,
             recordUndoEntry: true
         )
+    }
+
+    private func registerDrawingUndo(from oldDrawing: PKDrawing, to newDrawing: PKDrawing, vm: CanvasViewModel) {
+        pkCanvasView.undoManager?.registerUndo(withTarget: pkCanvasView) { [weak self] canvas in
+            guard let self else { return }
+            self.registerDrawingUndo(from: newDrawing, to: oldDrawing, vm: vm)
+            self.isProgrammaticallyUpdatingDrawing = true
+            canvas.drawing = oldDrawing
+            self.isProgrammaticallyUpdatingDrawing = false
+            if self.isZoomWindowVisible {
+                self.zoomWritingWindowView.syncDrawing(oldDrawing)
+            }
+            vm.handleInkDrawingChanged(
+                oldDrawing,
+                canUndo: canvas.undoManager?.canUndo ?? false,
+                canRedo: canvas.undoManager?.canRedo ?? false,
+                recordUndoEntry: false
+            )
+        }
     }
 
     private func snapLastStrokeIfRecognized(vm: CanvasViewModel, notifyOnMiss: Bool) {
@@ -888,6 +1249,7 @@ public final class HybridCanvasContainerView: UIView {
 
     private func canPerformEdgePullPageTurn() -> Bool {
         guard let vm = viewModel else { return false }
+        if vm.isZoomLocked { return false }
         if vm.editingRichTextID != nil || radialPaletteView.isPresented { return false }
         if (vm.interactionMode == .objectSelect || vm.interactionMode == .richText) && vm.selectedElementID != nil { return false }
         if outerScrollView.isZooming || outerScrollView.isZoomBouncing { return false }
@@ -921,15 +1283,18 @@ public final class HybridCanvasContainerView: UIView {
         let pullPrevDistance = minOffsetX - scrollView.contentOffset.x
 
         let threshold = edgePullTriggerThreshold()
+        let disarmThreshold = max(32.0, threshold - 12.0)
         let showThreshold: CGFloat = 20.0
 
         if pullNextDistance > showThreshold && translation.x < 0 {
             let progress = min(1.0, (pullNextDistance - showThreshold) / max(1, threshold - showThreshold))
-            let isArmed = pullNextDistance >= threshold
+            let wasArmedNext = (armedEdgePullDirection == .next)
+            let isArmed = wasArmedNext ? (pullNextDistance >= disarmThreshold) : (pullNextDistance >= threshold)
             updateEdgePullPill(direction: .next, progress: progress, isArmed: isArmed)
         } else if pullPrevDistance > showThreshold && translation.x > 0 {
             let progress = min(1.0, (pullPrevDistance - showThreshold) / max(1, threshold - showThreshold))
-            let isArmed = pullPrevDistance >= threshold
+            let wasArmedPrev = (armedEdgePullDirection == .previous)
+            let isArmed = wasArmedPrev ? (pullPrevDistance >= disarmThreshold) : (pullPrevDistance >= threshold)
             updateEdgePullPill(direction: .previous, progress: progress, isArmed: isArmed)
         } else {
             resetEdgePullIndicator(animated: true)
@@ -983,29 +1348,47 @@ public final class HybridCanvasContainerView: UIView {
             symbol = "chevron.left.circle.fill"
         }
 
-        pagePullIndicatorView.configure(title: title, symbolName: symbol, progress: progress, isArmed: isArmed)
-        let pillSize = pagePullIndicatorView.intrinsicContentSize
-        let xPos: CGFloat = (direction == .next)
-            ? (bounds.width - pillSize.width - 18)
-            : 18
-        pagePullIndicatorView.frame = CGRect(
-            x: xPos,
-            y: bounds.midY - pillSize.height * 0.5,
-            width: pillSize.width,
-            height: pillSize.height
-        )
-        pagePullIndicatorView.isHidden = false
+        if isHidingPullIndicator {
+            pagePullIndicatorView.layer.removeAllAnimations()
+            isHidingPullIndicator = false
+        }
+        let needsGeometryUpdate = (title != lastPullIndicatorTitle)
+            || (direction != lastPullIndicatorDirection)
+            || (isArmed != lastPullIndicatorArmed)
+            || pagePullIndicatorView.isHidden
+
+        if needsGeometryUpdate {
+            lastPullIndicatorTitle = title
+            lastPullIndicatorDirection = direction
+            lastPullIndicatorArmed = isArmed
+
+            pagePullIndicatorView.configure(title: title, symbolName: symbol, progress: progress, isArmed: isArmed)
+            let pillSize = pagePullIndicatorView.preferredSize()
+            let centerX: CGFloat = (direction == .next)
+                ? (bounds.width - pillSize.width * 0.5 - 18)
+                : (18 + pillSize.width * 0.5)
+            // Use bounds + center (never .frame) so layout of superview is never invalidated during scroll!
+            pagePullIndicatorView.bounds = CGRect(origin: .zero, size: pillSize)
+            pagePullIndicatorView.center = CGPoint(x: centerX, y: bounds.midY)
+            pagePullIndicatorView.layoutContent(for: pillSize)
+            pagePullIndicatorView.isHidden = false
+        } else {
+            pagePullIndicatorView.updateProgressScale(progress: progress, isArmed: isArmed)
+        }
+
         pagePullIndicatorView.alpha = max(0.35, min(1.0, progress * 1.35))
     }
 
     private func resetEdgePullIndicator(animated: Bool) {
         armedEdgePullDirection = nil
         didFireEdgePullHaptic = false
-        guard !pagePullIndicatorView.isHidden else { return }
+        guard !pagePullIndicatorView.isHidden && !isHidingPullIndicator else { return }
         if animated {
+            isHidingPullIndicator = true
             UIView.animate(withDuration: 0.16, delay: 0, options: [.beginFromCurrentState]) {
                 self.pagePullIndicatorView.alpha = 0
             } completion: { _ in
+                self.isHidingPullIndicator = false
                 if self.pagePullIndicatorView.alpha == 0 {
                     self.pagePullIndicatorView.isHidden = true
                 }
@@ -1078,8 +1461,8 @@ extension HybridCanvasContainerView: UIScrollViewDelegate {
         resetEdgePullIndicator(animated: true)
 
         if let direction = triggeredDirection {
-            // Stop bounce inertia smoothly as the 3D page-turn begins
-            targetContentOffset.pointee = scrollView.contentOffset
+            // Clamp resting offset cleanly within valid scroll bounds before launching the 3D flip
+            targetContentOffset.pointee.x = max(minOffsetX, min(maxOffsetX, scrollView.contentOffset.x))
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 switch direction {
@@ -1101,6 +1484,7 @@ extension HybridCanvasContainerView: UIScrollViewDelegate {
     public func scrollViewDidZoom(_ scrollView: UIScrollView) {
         resetEdgePullIndicator(animated: false)
         centerPageContentIfNeeded()
+        interactiveOverlayView.updateZoomScaleForChrome(scrollView.zoomScale)
         // CRITICAL: Do NOT mutate `@Observable viewModel.currentZoomScale` mid-pinch,
         // otherwise SwiftUI triggers `updateUIView` on every pinch frame and can interrupt zoom!
     }
@@ -1115,11 +1499,31 @@ extension HybridCanvasContainerView: UIScrollViewDelegate {
 // MARK: - UIGestureRecognizerDelegate
 
 extension HybridCanvasContainerView: UIGestureRecognizerDelegate {
+    public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === twoFingerTapUndo || gestureRecognizer === threeFingerTapRedo {
+            if let touchedView = touch.view {
+                if touchedView.isDescendant(of: zoomWritingWindowView) || touchedView.isDescendant(of: radialPaletteView) {
+                    return false
+                }
+                var cursor: UIView? = touchedView
+                while let current = cursor, current !== self {
+                    if current is UIControl {
+                        return false
+                    }
+                    cursor = current.superview
+                }
+            }
+        }
+        return true
+    }
+
     public func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        if gestureRecognizer === shapeHoldTracker {
+        if gestureRecognizer === shapeHoldTracker
+            || gestureRecognizer === twoFingerTapUndo
+            || gestureRecognizer === threeFingerTapRedo {
             return true
         }
         return false
@@ -1138,6 +1542,10 @@ extension HybridCanvasContainerView: PKCanvasViewDelegate, PKToolPickerObserver 
             return
         }
 
+        if isZoomWindowVisible {
+            zoomWritingWindowView.syncDrawing(canvasView.drawing)
+        }
+
         vm.handleInkDrawingChanged(
             canvasView.drawing,
             canUndo: canvasView.undoManager?.canUndo ?? false,
@@ -1146,9 +1554,14 @@ extension HybridCanvasContainerView: PKCanvasViewDelegate, PKToolPickerObserver 
         )
     }
 
+    public func toolPickerIsRulerActiveDidChange(_ toolPicker: PKToolPicker) {
+        viewModel?.isRulerActive = pkCanvasView.isRulerActive
+    }
+
     public func toolPickerSelectedToolDidChange(_ toolPicker: PKToolPicker) {
         guard let vm = viewModel else { return }
         let selected = pkCanvasView.tool
+        zoomWritingWindowView.syncTool(selected)
 
         if let inking = selected as? PKInkingTool {
             previousNonEraserTool = inking
@@ -1225,6 +1638,7 @@ extension HybridCanvasContainerView: PencilProInteractionControllerDelegate {
         }
 
         syncModeAndToolPicker(from: vm)
+        zoomWritingWindowView.syncTool(pkCanvasView.tool)
         HapticFeedbackEngine.shared.toolSelected(at: location)
     }
 
@@ -1348,52 +1762,65 @@ extension HybridCanvasContainerView: InteractiveOverlayViewDelegate {
 
 // MARK: - Tactile Edge-Pull Page Turn Indicator Pill
 
+/// Pure manual-layout indicator pill (zero Auto Layout, zero UIStackView, zero UIVisualEffectView transform)
+/// so updating it inside `scrollViewDidScroll` NEVER triggers superview layout passes or UIScrollView jitter.
 private final class EdgePagePullIndicatorView: UIView {
-    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let pillSurfaceView = UIView()
     private let iconView = UIImageView()
     private let titleLabel = UILabel()
-    private let stackView = UIStackView()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false
 
-        blurView.layer.cornerRadius = 18
-        blurView.layer.masksToBounds = true
-        blurView.layer.borderWidth = 1.2
-        blurView.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
-        addSubview(blurView)
-
-        layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.16
-        layer.shadowRadius = 12
-        layer.shadowOffset = CGSize(width: 0, height: 4)
+        pillSurfaceView.backgroundColor = UIColor.secondarySystemBackground.withAlphaComponent(0.96)
+        pillSurfaceView.layer.cornerRadius = 18
+        pillSurfaceView.layer.borderWidth = 1.2
+        pillSurfaceView.layer.borderColor = UIColor.separator.withAlphaComponent(0.42).cgColor
+        pillSurfaceView.layer.shadowColor = UIColor.black.cgColor
+        pillSurfaceView.layer.shadowOpacity = 0.16
+        pillSurfaceView.layer.shadowRadius = 10
+        pillSurfaceView.layer.shadowOffset = CGSize(width: 0, height: 4)
+        addSubview(pillSurfaceView)
 
         iconView.contentMode = .scaleAspectFit
         titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
         titleLabel.textColor = .label
+        titleLabel.lineBreakMode = .byClipping
 
-        stackView.axis = .horizontal
-        stackView.alignment = .center
-        stackView.spacing = 6
-        stackView.addArrangedSubview(iconView)
-        stackView.addArrangedSubview(titleLabel)
-        blurView.contentView.addSubview(stackView)
+        pillSurfaceView.addSubview(iconView)
+        pillSurfaceView.addSubview(titleLabel)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override var intrinsicContentSize: CGSize {
+    func preferredSize() -> CGSize {
         let textW = (titleLabel.text as NSString?)?.size(withAttributes: [.font: titleLabel.font as Any]).width ?? 80
-        return CGSize(width: ceil(textW) + 46, height: 36)
+        return CGSize(width: ceil(textW) + 48, height: 36)
     }
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        blurView.frame = bounds
-        stackView.frame = bounds.insetBy(dx: 12, dy: 4)
+    func layoutContent(for size: CGSize) {
+        pillSurfaceView.bounds = CGRect(origin: .zero, size: size)
+        pillSurfaceView.center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+
+        let iconSide: CGFloat = 16
+        let paddingX: CGFloat = 12
+        let spacing: CGFloat = 6
+        iconView.frame = CGRect(
+            x: paddingX,
+            y: (size.height - iconSide) * 0.5,
+            width: iconSide,
+            height: iconSide
+        )
+        let labelX = paddingX + iconSide + spacing
+        titleLabel.frame = CGRect(
+            x: labelX,
+            y: 0,
+            width: max(0, size.width - labelX - paddingX),
+            height: size.height
+        )
     }
 
     func configure(title: String, symbolName: String, progress: CGFloat, isArmed: Bool) {
@@ -1402,19 +1829,22 @@ private final class EdgePagePullIndicatorView: UIView {
         iconView.image = UIImage(systemName: symbolName, withConfiguration: cfg)
 
         if isArmed {
-            blurView.contentView.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.90)
-            blurView.layer.borderColor = UIColor.systemBlue.cgColor
+            pillSurfaceView.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.95)
+            pillSurfaceView.layer.borderColor = UIColor.systemBlue.cgColor
             iconView.tintColor = .white
             titleLabel.textColor = .white
-            transform = CGAffineTransform(scaleX: 1.04, y: 1.04)
         } else {
-            blurView.contentView.backgroundColor = .clear
-            blurView.layer.borderColor = UIColor.separator.withAlphaComponent(0.4).cgColor
+            pillSurfaceView.backgroundColor = UIColor.secondarySystemBackground.withAlphaComponent(0.96)
+            pillSurfaceView.layer.borderColor = UIColor.separator.withAlphaComponent(0.42).cgColor
             iconView.tintColor = .secondaryLabel
             titleLabel.textColor = .label
-            let s = 0.92 + 0.08 * progress
-            transform = CGAffineTransform(scaleX: s, y: s)
         }
-        setNeedsLayout()
+        updateProgressScale(progress: progress, isArmed: isArmed)
+    }
+
+    func updateProgressScale(progress: CGFloat, isArmed: Bool) {
+        let s: CGFloat = isArmed ? 1.04 : (0.92 + 0.08 * progress)
+        // Mutating CALayer transform directly is GPU-composited and never invalidates UIKit layout.
+        pillSurfaceView.layer.transform = CATransform3DMakeScale(s, s, 1.0)
     }
 }

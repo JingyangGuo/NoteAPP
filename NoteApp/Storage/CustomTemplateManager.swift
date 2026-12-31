@@ -259,6 +259,12 @@ public final class CustomTemplateManager {
 
     // MARK: - Persistence
 
+    /// Reloads template metadata from disk and purges cached template bitmaps (used after backup restore).
+    public func reloadFromDisk() {
+        imageCache.removeAllObjects()
+        loadManifest()
+    }
+
     private func loadManifest() {
         guard let data = try? Data(contentsOf: manifestURL),
               let decoded = try? JSONDecoder().decode([CustomPaperTemplate].self, from: data) else {

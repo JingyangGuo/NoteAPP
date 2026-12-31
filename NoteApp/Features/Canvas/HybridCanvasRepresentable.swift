@@ -11,6 +11,7 @@ public struct HybridCanvasRepresentable: UIViewRepresentable {
     public var onToggleAudioPlayback: ((AudioElement) -> Void)?
     public var onSwipeNextPage: (() -> Void)?
     public var onSwipePreviousPage: (() -> Void)?
+    public var onDropPDFURL: ((URL) -> Void)?
     public var onContainerReady: ((HybridCanvasContainerView) -> Void)?
 
     public init(
@@ -22,6 +23,7 @@ public struct HybridCanvasRepresentable: UIViewRepresentable {
         onToggleAudioPlayback: ((AudioElement) -> Void)? = nil,
         onSwipeNextPage: (() -> Void)? = nil,
         onSwipePreviousPage: (() -> Void)? = nil,
+        onDropPDFURL: ((URL) -> Void)? = nil,
         onContainerReady: ((HybridCanvasContainerView) -> Void)? = nil
     ) {
         self.page = page
@@ -32,6 +34,7 @@ public struct HybridCanvasRepresentable: UIViewRepresentable {
         self.onToggleAudioPlayback = onToggleAudioPlayback
         self.onSwipeNextPage = onSwipeNextPage
         self.onSwipePreviousPage = onSwipePreviousPage
+        self.onDropPDFURL = onDropPDFURL
         self.onContainerReady = onContainerReady
     }
 
@@ -40,6 +43,7 @@ public struct HybridCanvasRepresentable: UIViewRepresentable {
         container.onToggleAudioHandler = onToggleAudioPlayback
         container.onSwipeNextPage = onSwipeNextPage
         container.onSwipePreviousPage = onSwipePreviousPage
+        container.onDropPDFURL = onDropPDFURL
         container.synchronize(
             with: viewModel,
             page: page,
@@ -57,6 +61,7 @@ public struct HybridCanvasRepresentable: UIViewRepresentable {
         uiView.onToggleAudioHandler = onToggleAudioPlayback
         uiView.onSwipeNextPage = onSwipeNextPage
         uiView.onSwipePreviousPage = onSwipePreviousPage
+        uiView.onDropPDFURL = onDropPDFURL
         uiView.synchronize(
             with: viewModel,
             page: page,

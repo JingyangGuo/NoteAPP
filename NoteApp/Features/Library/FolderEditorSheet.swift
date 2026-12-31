@@ -52,8 +52,12 @@ public struct FolderEditorSheet: View {
 
     private var isEditing: Bool { editingFolder != nil }
 
+    private var activeFolders: [NoteFolder] {
+        allFolders.filter { $0.deletedAt == nil }
+    }
+
     private var validParentCandidates: [NoteFolder] {
-        allFolders.filter { candidate in
+        activeFolders.filter { candidate in
             guard let editingFolder else { return true }
             // Prevent moving a folder into itself or any of its descendants.
             return !editingFolder.containsDescendant(folderID: candidate.id)
@@ -177,12 +181,12 @@ public struct FolderEditorSheet: View {
                 }
             }
         }
-        .frame(minWidth: 460, minHeight: 540)
+        .adaptiveSheetFrame(idealWidth: 460, idealHeight: 540)
     }
 
     private func saveFolder() {
         let now = Date()
-        let resolvedParent = allFolders.first { $0.id == selectedParentID }
+        let resolvedParent = activeFolders.first { $0.id == selectedParentID }
 
         if let folder = editingFolder {
             folder.name = resolvedName
@@ -200,8 +204,8 @@ public struct FolderEditorSheet: View {
             return
         }
 
-        let siblingCount = resolvedParent?.subfolders.count
-            ?? allFolders.filter { $0.parentFolder == nil }.count
+        let siblingCount = resolvedParent?.sortedSubfolders.count
+            ?? activeFolders.filter { $0.parentFolder == nil }.count
 
         let newFolder = NoteFolder(
             name: resolvedName,

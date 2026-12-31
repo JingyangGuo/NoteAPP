@@ -166,7 +166,7 @@ public struct CustomTemplatesSheet: View {
                 Text(errorMessage ?? "")
             }
         }
-        .frame(minWidth: 640, minHeight: 520)
+        .adaptiveSheetFrame(idealWidth: 640, idealHeight: 520)
     }
 }
 

@@ -12,6 +12,8 @@ import UIKit
 public struct NotebookWorkspaceView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.adaptiveMetrics) private var metrics
+    @Environment(\.openWindow) private var openWindow
 
     public let notebook: Notebook
     public let router: NavigationRouter
@@ -20,6 +22,7 @@ public struct NotebookWorkspaceView: View {
     @State private var audioManager = AudioPlayerManager.shared
     @State private var recorderService = AudioRecorderService.shared
     @State private var isSidebarVisible: Bool = true
+    @State private var hasInitializedSidebarForMetrics: Bool = false
     @State private var canvasContainerBox = WeakCanvasContainerBox()
 
     // Media pickers & editors
@@ -33,7 +36,11 @@ public struct NotebookWorkspaceView: View {
     @State private var isPresentingStickerLibrary: Bool = false
     @State private var isPresentingActiveRecallDeck: Bool = false
     @State private var isPresentingNotebookSearch: Bool = false
+    @State private var isPresentingBookmarksOutline: Bool = false
     @State private var isPresentingPDFExport: Bool = false
+    @State private var pendingExportBookmarkedPDF: Bool = false
+    @State private var pdfExportInitialRange: PDFExportPageRange = .allPages
+    @State private var richTextBackdropCommitToken: UUID = UUID()
     @State private var importErrorMessage: String?
 
     public init(notebook: Notebook, router: NavigationRouter) {
@@ -64,6 +71,23 @@ public struct NotebookWorkspaceView: View {
         return canvasViewModel.overlayState.textElements.first { $0.id == editingID }
     }
 
+    private var isWorkspaceKeyboardShortcutEnabled: Bool {
+        canvasViewModel.editingRichTextID == nil
+            && !isPresentingPhotoPicker
+            && activeDocumentImport == nil
+            && editingImageElement == nil
+            && !isEditingNotebookCover
+            && !isPresentingCustomTemplates
+            && !isEditingCurrentPageTags
+            && !isPresentingStickerLibrary
+            && !isPresentingActiveRecallDeck
+            && !isPresentingNotebookSearch
+            && !isPresentingBookmarksOutline
+            && !isPresentingPDFExport
+            && router.externalPreviewURL == nil
+            && importErrorMessage == nil
+    }
+
     // MARK: - Body
 
     public var body: some View {
@@ -73,6 +97,9 @@ public struct NotebookWorkspaceView: View {
                 pageNumber: activePageNumber,
                 totalPages: orderedPages.count,
                 isSidebarVisible: isSidebarVisible,
+                isCurrentPageBookmarked: activePage?.isBookmarked ?? false,
+                currentPageBookmarkColorHex: activePage?.effectiveBookmarkColorHex ?? BookmarkColorPreset.amber.hex,
+                bookmarkCount: orderedPages.filter(\.isBookmarked).count,
                 onBackToLibrary: {
                     canvasViewModel.flushPendingSavesImmediately()
                     try? modelContext.save()
@@ -95,6 +122,19 @@ public struct NotebookWorkspaceView: View {
                 onImportAudio: {
                     activeDocumentImport = .audioAttachment
                 },
+                onToggleCurrentPageBookmark: {
+                    toggleCurrentPageBookmark()
+                },
+                onOpenBookmarksOutline: {
+                    isPresentingBookmarksOutline = true
+                },
+                onOpenInNewWindow: {
+                    canvasViewModel.flushPendingSavesImmediately()
+                    try? modelContext.save()
+                    openWindow(id: "notebook-window", value: notebook.id)
+                    HapticFeedbackEngine.shared.toolSelected()
+                    router.showToast("已在新窗口打开《\(notebook.title)》，支持分屏 / 双屏对照")
+                },
                 onOpenStickers: {
                     isPresentingStickerLibrary = true
                 },
@@ -108,6 +148,7 @@ public struct NotebookWorkspaceView: View {
                 },
                 onExportPDF: {
                     canvasViewModel.flushPendingSavesImmediately()
+                    pdfExportInitialRange = .allPages
                     isPresentingPDFExport = true
                 },
                 onStartAudioRecording: {
@@ -138,36 +179,18 @@ public struct NotebookWorkspaceView: View {
                 }
             )
 
-            HStack(spacing: 0) {
-                if isSidebarVisible {
-                    PageThumbnailSidebarView(
-                        notebook: notebook,
-                        selectedPageID: Binding(
-                            get: { activePage?.id },
-                            set: { newID in
-                                guard newID != router.activePageID else { return }
-                                if let newID,
-                                   let curIdx = activePage.flatMap({ cur in orderedPages.firstIndex(where: { $0.id == cur.id }) }),
-                                   let targetIdx = orderedPages.firstIndex(where: { $0.id == newID }) {
-                                    canvasViewModel.pendingPageFlipDirection = (targetIdx >= curIdx) ? .next : .previous
-                                }
-                                canvasViewModel.flushPendingSavesImmediately()
-                                router.activePageID = newID
-                            }
-                        ),
-                        thumbnailRefreshToken: canvasViewModel.thumbnailRefreshToken,
-                        onRequestImportPDF: {
-                            activeDocumentImport = .pdfBackground
-                        }
-                    )
-                    .frame(width: 196)
-                    .transition(.move(edge: .leading))
+            ZStack(alignment: .leading) {
+                HStack(spacing: 0) {
+                    if isSidebarVisible && !metrics.shouldOverlayPageSidebar {
+                        pageSidebarComponent
+                            .frame(width: metrics.pageSidebarWidth)
+                            .transition(.move(edge: .leading))
 
-                    Divider()
-                }
+                        Divider()
+                    }
 
-                // Center Hybrid Canvas Stage + Floating Overlays
-                ZStack {
+                    // Center Hybrid Canvas Stage + Floating Overlays
+                    ZStack {
                     if let page = activePage {
                         switch canvasViewModel.readingLayout {
                         case .singlePageHorizontal:
@@ -185,6 +208,9 @@ public struct NotebookWorkspaceView: View {
                                 },
                                 onSwipePreviousPage: {
                                     handleFingerSwipePreviousPage()
+                                },
+                                onDropPDFURL: { droppedTempURL in
+                                    handleDroppedPDF(from: droppedTempURL)
                                 },
                                 onContainerReady: { container in
                                     canvasContainerBox.container = container
@@ -308,7 +334,8 @@ public struct NotebookWorkspaceView: View {
                         Color.black.opacity(0.16)
                             .ignoresSafeArea()
                             .onTapGesture {
-                                canvasViewModel.editingRichTextID = nil
+                                // Auto-commit unsaved edits when tapping outside instead of silently discarding
+                                richTextBackdropCommitToken = UUID()
                             }
                             .transition(.opacity)
 
@@ -317,6 +344,7 @@ public struct NotebookWorkspaceView: View {
                             RichTextFormattingBar(
                                 element: editingText,
                                 currentNotebookID: notebook.id,
+                                externalCommitToken: richTextBackdropCommitToken,
                                 onCommit: { updatedElement in
                                     canvasViewModel.commitOverlayMutation { state in
                                         if let idx = state.textElements.firstIndex(where: { $0.id == updatedElement.id }) {
@@ -341,6 +369,7 @@ public struct NotebookWorkspaceView: View {
                             )
                             .padding(.horizontal, 24)
                             .padding(.bottom, 18)
+                            .id(editingText.id)
                         }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
@@ -348,21 +377,6 @@ public struct NotebookWorkspaceView: View {
                     // Bottom Docked Mini Audio Player Bar (with #9 Sync Timestamp Page Jump)
                     if audioManager.activeAudioID != nil && activeEditingRichTextElement == nil {
                         VStack {
-                            if !canvasViewModel.activeSearchHighlightRects.isEmpty && canvasViewModel.searchHighlightPageID == activePage?.id {
-                                Button {
-                                    canvasViewModel.clearSearchHighlights()
-                                } label: {
-                                    Label("清除搜索高亮", systemImage: "xmark.circle.fill")
-                                        .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 7)
-                                        .background(.ultraThickMaterial, in: Capsule())
-                                        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.55), lineWidth: 1))
-                                }
-                                .buttonStyle(.plain)
-                                .transition(.move(edge: .top).combined(with: .opacity))
-                            }
-
                             Spacer()
                             AudioMiniPlayerOverlayView(playerManager: audioManager) { marker in
                                 if orderedPages.contains(where: { $0.id == marker.pageID }) {
@@ -379,10 +393,51 @@ public struct NotebookWorkspaceView: View {
                 }
                 .animation(.spring(response: 0.28, dampingFraction: 0.86), value: activeEditingRichTextElement?.id)
                 .animation(.spring(response: 0.28, dampingFraction: 0.86), value: audioManager.activeAudioID)
+                }
+
+                // Slide Over / 1/3 Split View adaptive sliding drawer overlay so canvas retains full width
+                if isSidebarVisible && metrics.shouldOverlayPageSidebar {
+                    Color.black.opacity(0.24)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                isSidebarVisible = false
+                            }
+                        }
+                        .transition(.opacity)
+
+                    pageSidebarComponent
+                        .frame(width: metrics.pageSidebarWidth)
+                        .shadow(color: Color.black.opacity(0.22), radius: 16, x: 4, y: 0)
+                        .transition(.move(edge: .leading))
+                }
             }
         }
         .background(Color(uiColor: .systemGroupedBackground))
+        .background(
+            CanvasKeyboardShortcutsView(
+                viewModel: canvasViewModel,
+                isEnabled: isWorkspaceKeyboardShortcutEnabled,
+                onOpenSearch: {
+                    canvasViewModel.flushPendingSavesImmediately()
+                    isPresentingNotebookSearch = true
+                },
+                onToggleBookmark: {
+                    toggleCurrentPageBookmark()
+                },
+                onPreviousPage: {
+                    handleFingerSwipePreviousPage()
+                },
+                onNextPage: {
+                    handleFingerSwipeNextPage()
+                }
+            )
+        )
         .onAppear {
+            if !hasInitializedSidebarForMetrics {
+                hasInitializedSidebarForMetrics = true
+                isSidebarVisible = metrics.defaultSidebarVisible
+            }
             ensureNotebookHasAtLeastOnePage()
             bindCanvasViewModelCallbacks()
         }
@@ -507,8 +562,44 @@ public struct NotebookWorkspaceView: View {
                 }
             )
         }
+        .sheet(
+            isPresented: $isPresentingBookmarksOutline,
+            onDismiss: {
+                if pendingExportBookmarkedPDF {
+                    pendingExportBookmarkedPDF = false
+                    pdfExportInitialRange = .bookmarkedOnly
+                    isPresentingPDFExport = true
+                }
+            }
+        ) {
+            BookmarksOutlineSheet(
+                notebook: notebook,
+                currentPage: activePage,
+                onSelectPage: { targetPage in
+                    if let curIdx = activePage.flatMap({ cur in orderedPages.firstIndex(where: { $0.id == cur.id }) }),
+                       let targetIdx = orderedPages.firstIndex(where: { $0.id == targetPage.id }),
+                       curIdx != targetIdx {
+                        canvasViewModel.pendingPageFlipDirection = (targetIdx >= curIdx) ? .next : .previous
+                    }
+                    canvasViewModel.flushPendingSavesImmediately()
+                    router.activePageID = targetPage.id
+                    notebook.lastOpenedPageIndex = targetPage.pageIndex
+                    try? modelContext.save()
+                    HapticFeedbackEngine.shared.toolSelected()
+                    router.showToast("已跳转至书签：\(targetPage.resolvedBookmarkTitle)")
+                },
+                onExportBookmarkedPDF: {
+                    canvasViewModel.flushPendingSavesImmediately()
+                    pendingExportBookmarkedPDF = true
+                }
+            )
+        }
         .sheet(isPresented: $isPresentingPDFExport) {
-            PDFExportSheet(notebook: notebook, currentPage: activePage)
+            PDFExportSheet(
+                notebook: notebook,
+                currentPage: activePage,
+                initialPageRange: pdfExportInitialRange
+            )
         }
         .sheet(isPresented: $isEditingNotebookCover) {
             CreateNotebookSheet(editingNotebook: notebook) { _ in
@@ -563,6 +654,51 @@ public struct NotebookWorkspaceView: View {
         } message: {
             Text(importErrorMessage ?? "")
         }
+    }
+
+    // MARK: - Adaptive Sidebar & Bookmark Helpers
+
+    private var pageSidebarComponent: some View {
+        PageThumbnailSidebarView(
+            notebook: notebook,
+            selectedPageID: Binding(
+                get: { activePage?.id },
+                set: { newID in
+                    guard newID != router.activePageID else { return }
+                    if let newID,
+                       let curIdx = activePage.flatMap({ cur in orderedPages.firstIndex(where: { $0.id == cur.id }) }),
+                       let targetIdx = orderedPages.firstIndex(where: { $0.id == newID }) {
+                        canvasViewModel.pendingPageFlipDirection = (targetIdx >= curIdx) ? .next : .previous
+                    }
+                    canvasViewModel.flushPendingSavesImmediately()
+                    router.activePageID = newID
+                    if metrics.shouldOverlayPageSidebar {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                            isSidebarVisible = false
+                        }
+                    }
+                }
+            ),
+            thumbnailRefreshToken: canvasViewModel.thumbnailRefreshToken,
+            onRequestImportPDF: {
+                activeDocumentImport = .pdfBackground
+            }
+        )
+    }
+
+    private func toggleCurrentPageBookmark() {
+        guard let page = activePage else { return }
+        page.isBookmarked.toggle()
+        page.bookmarkedAt = page.isBookmarked ? Date() : nil
+        page.updatedAt = Date()
+        notebook.updatedAt = Date()
+        try? modelContext.save()
+        HapticFeedbackEngine.shared.toolSelected()
+        router.showToast(
+            page.isBookmarked
+                ? "已加入书签：第 \(page.pageIndex + 1) 页（点击页码胶囊可命名与配色）"
+                : "已取消第 \(page.pageIndex + 1) 页书签"
+        )
     }
 
     // MARK: - Wiring & Initialization
@@ -654,6 +790,7 @@ public struct NotebookWorkspaceView: View {
                 markers: completed.markers
             )
         } else {
+            canvasViewModel.flushPendingSavesImmediately()
             let storage = NoteStorageManager.shared
             var originOverlay = storage.loadOverlayState(
                 for: completed.originPageID,
@@ -873,6 +1010,18 @@ public struct NotebookWorkspaceView: View {
         } catch {
             importErrorMessage = "图片导入失败：\(error.localizedDescription)"
         }
+    }
+
+    private func handleDroppedPDF(from tempURL: URL) {
+        defer {
+            let stagingDir = tempURL.deletingLastPathComponent()
+            if stagingDir.lastPathComponent.hasPrefix("NoteAppDrops-") {
+                try? FileManager.default.removeItem(at: stagingDir)
+            } else {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+        handleImportedPDF(from: tempURL)
     }
 
     private func handleImportedPDF(from url: URL) {

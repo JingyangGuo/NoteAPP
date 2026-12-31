@@ -144,7 +144,7 @@ public struct CreateNotebookSheet: View {
                 }
             }
         }
-        .frame(minWidth: 720, minHeight: 580)
+        .adaptiveSheetFrame(idealWidth: 720, idealHeight: 580)
     }
 
     // MARK: - Left Preview Stage

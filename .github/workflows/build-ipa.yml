@@ -51,6 +51,11 @@ jobs:
           xcodebuild -version
           xcodebuild -showsdks
 
+      - name: Validate Info.plist syntax
+        run: |
+          set -euo pipefail
+          plutil -lint NoteApp/SupportingFiles/Info.plist
+
       - name: Install XcodeGen
         run: |
           set -euo pipefail
@@ -118,3 +123,19 @@ jobs:
           path: build/NoteApp-Unsigned.ipa
           if-no-files-found: error
           retention-days: 30
+
+      - name: Write Build Summary
+        run: |
+          set -euo pipefail
+          IPA_SIZE=$(ls -lh build/NoteApp-Unsigned.ipa | awk '{print $5}')
+          SWIFT_COUNT=$(find NoteApp -name '*.swift' | wc -l | tr -d ' ')
+          XCODE_VER=$(xcodebuild -version | head -n 1)
+          {
+            echo "## NoteApp Unsigned iPadOS IPA Build"
+            echo ""
+            echo "- **Runner**: \`${{ inputs.runner || 'macos-15-intel' }}\`"
+            echo "- **Toolchain**: \`${XCODE_VER}\`"
+            echo "- **Swift Source Files**: \`${SWIFT_COUNT}\`"
+            echo "- **Artifact Size**: \`${IPA_SIZE}\` (\`NoteApp-Unsigned.ipa\`)"
+            echo "- **Info.plist Lint**: Passed (\`plutil -lint\`)"
+          } >> "$GITHUB_STEP_SUMMARY"

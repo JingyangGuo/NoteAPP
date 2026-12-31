@@ -20,6 +20,7 @@ public final class AudioRecorderService: NSObject {
     public static let shared = AudioRecorderService()
 
     public private(set) var isRecording: Bool = false
+    public private(set) var isPaused: Bool = false
     public private(set) var elapsedSeconds: TimeInterval = 0
     public private(set) var normalizedMeterLevel: Float = 0
     public private(set) var recordedMarkers: [AudioTimestampMarker] = []
@@ -30,9 +31,29 @@ public final class AudioRecorderService: NSObject {
     private var activeFileName: String?
     private var activeNotebookID: UUID?
     private var activeOriginPageID: UUID?
+    nonisolated(unsafe) private var interruptionObserver: NSObjectProtocol?
 
     private override init() {
         super.init()
+        registerAudioSessionObservers()
+    }
+
+    private func registerAudioSessionObservers() {
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] notification in
+            let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            guard let typeRaw else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let interruptionType = AVAudioSession.InterruptionType(rawValue: typeRaw)
+                if interruptionType == .began, self.isRecording, !self.isPaused {
+                    self.pauseRecording()
+                }
+            }
+        }
     }
 
     // MARK: - Recording Lifecycle
@@ -93,21 +114,52 @@ public final class AudioRecorderService: NSObject {
                 )
             ]
             isRecording = true
+            isPaused = false
             startMeterTimer()
             HapticFeedbackEngine.shared.toolSelected()
             return true
         } catch {
             lastErrorMessage = "启动录音失败：\(error.localizedDescription)"
+            deactivateAudioSession()
             return false
+        }
+    }
+
+    public func pauseRecording() {
+        guard isRecording, !isPaused, let avRecorder = recorder else { return }
+        elapsedSeconds = max(elapsedSeconds, avRecorder.currentTime)
+        avRecorder.pause()
+        isPaused = true
+        normalizedMeterLevel = 0
+        stopMeterTimer()
+        HapticFeedbackEngine.shared.toolSelected()
+    }
+
+    public func resumeRecording() {
+        guard isRecording, isPaused, let avRecorder = recorder else { return }
+        if avRecorder.record() {
+            isPaused = false
+            startMeterTimer()
+            HapticFeedbackEngine.shared.toolSelected()
+        } else {
+            lastErrorMessage = "无法恢复录音。"
+        }
+    }
+
+    public func togglePauseResume() {
+        if isPaused {
+            resumeRecording()
+        } else {
+            pauseRecording()
         }
     }
 
     /// Logs a timestamp marker when flipping pages during active recording or manually flagging a key moment.
     public func addMarker(pageID: UUID, pageNumber: Int, label: String) {
         guard isRecording else { return }
-        let timestamp = recorder?.currentTime ?? elapsedSeconds
+        let liveTime = isPaused ? elapsedSeconds : max(elapsedSeconds, recorder?.currentTime ?? 0)
         let marker = AudioTimestampMarker(
-            timestampSeconds: timestamp,
+            timestampSeconds: liveTime,
             pageID: pageID,
             pageNumber: pageNumber,
             label: label
@@ -124,9 +176,10 @@ public final class AudioRecorderService: NSObject {
             return nil
         }
 
-        let finalDuration = max(0.5, avRecorder.currentTime)
+        let finalDuration = max(0.5, max(avRecorder.currentTime, elapsedSeconds))
         avRecorder.stop()
         stopMeterTimer()
+        deactivateAudioSession()
 
         let formatter = DateFormatter()
         formatter.dateFormat = "MM-dd HH:mm"
@@ -146,6 +199,7 @@ public final class AudioRecorderService: NSObject {
         activeNotebookID = nil
         activeOriginPageID = nil
         isRecording = false
+        isPaused = false
         elapsedSeconds = 0
         normalizedMeterLevel = 0
         recordedMarkers = []
@@ -157,6 +211,7 @@ public final class AudioRecorderService: NSObject {
         guard isRecording else { return }
         recorder?.stop()
         stopMeterTimer()
+        deactivateAudioSession()
         if let fileName = activeFileName,
            let notebookID = activeNotebookID,
            let originPageID = activeOriginPageID {
@@ -167,9 +222,14 @@ public final class AudioRecorderService: NSObject {
         activeNotebookID = nil
         activeOriginPageID = nil
         isRecording = false
+        isPaused = false
         elapsedSeconds = 0
         normalizedMeterLevel = 0
         recordedMarkers = []
+    }
+
+    private func deactivateAudioSession() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     // MARK: - Metering Timer

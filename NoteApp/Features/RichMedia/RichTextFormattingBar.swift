@@ -7,6 +7,7 @@ import UIKit
 public struct RichTextFormattingBar: View {
     public let element: RichTextElement
     public let currentNotebookID: UUID?
+    public var externalCommitToken: UUID = UUID()
     public let onCommit: (RichTextElement) -> Void
     public let onDelete: () -> Void
     public let onCancel: () -> Void
@@ -18,6 +19,7 @@ public struct RichTextFormattingBar: View {
     @State private var showsBorder: Bool
     @State private var customTextColor: Color = Color(hex: "#1C2029")
     @State private var isPresentingHyperlinkSheet: Bool = false
+    @State private var hasFinalizedEdit: Bool = false
 
     private let textColorSwatches: [(name: String, hex: String)] = [
         ("炭黑", "#1C2029"),
@@ -50,6 +52,7 @@ public struct RichTextFormattingBar: View {
     public init(
         element: RichTextElement,
         currentNotebookID: UUID?,
+        externalCommitToken: UUID = UUID(),
         onCommit: @escaping (RichTextElement) -> Void,
         onDelete: @escaping () -> Void,
         onCancel: @escaping () -> Void,
@@ -57,6 +60,7 @@ public struct RichTextFormattingBar: View {
     ) {
         self.element = element
         self.currentNotebookID = currentNotebookID
+        self.externalCommitToken = externalCommitToken
         self.onCommit = onCommit
         self.onDelete = onDelete
         self.onCancel = onCancel
@@ -101,6 +105,9 @@ public struct RichTextFormattingBar: View {
                 draftAttributed = updated
             }
             controller.onTapLink = onTapLink
+        }
+        .onChange(of: externalCommitToken) { _, _ in
+            commitChanges(isAutoCommitFromBackdrop: true)
         }
         .sheet(isPresented: $isPresentingHyperlinkSheet) {
             HyperlinkEditorSheet(
@@ -163,22 +170,32 @@ public struct RichTextFormattingBar: View {
 
             Spacer()
 
-            Button(role: .destructive, action: onDelete) {
+            Button(role: .destructive) {
+                guard !hasFinalizedEdit else { return }
+                hasFinalizedEdit = true
+                onDelete()
+            } label: {
                 Image(systemName: "trash")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
 
-            Button("取消", action: onCancel)
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+            Button("取消") {
+                guard !hasFinalizedEdit else { return }
+                hasFinalizedEdit = true
+                onCancel()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .keyboardShortcut(.escape, modifiers: [])
 
             Button("完成") {
-                commitChanges()
+                commitChanges(isAutoCommitFromBackdrop: false)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .fontWeight(.semibold)
+            .keyboardShortcut(.return, modifiers: .command)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -251,17 +268,23 @@ public struct RichTextFormattingBar: View {
 
                 Divider().frame(height: 22)
 
-                // 3. Bold / Italic / Underline / Strikethrough
+                // 3. Bold / Italic / Underline / Strikethrough (with Magic Keyboard shortcuts ⌘B / ⌘I / ⌘U)
                 HStack(spacing: 4) {
                     formatToggleButton(symbol: "bold", isActive: controller.isBold) {
                         controller.toggleBold()
                     }
+                    .keyboardShortcut("b", modifiers: .command)
+
                     formatToggleButton(symbol: "italic", isActive: controller.isItalic) {
                         controller.toggleItalic()
                     }
+                    .keyboardShortcut("i", modifiers: .command)
+
                     formatToggleButton(symbol: "underline", isActive: controller.isUnderline) {
                         controller.toggleUnderline()
                     }
+                    .keyboardShortcut("u", modifiers: .command)
+
                     formatToggleButton(symbol: "strikethrough", isActive: controller.isStrikethrough) {
                         controller.toggleStrikethrough()
                     }
@@ -356,7 +379,7 @@ public struct RichTextFormattingBar: View {
 
                 Divider().frame(height: 22)
 
-                // 8. Hyperlink Insert & Remove
+                // 8. Hyperlink Insert & Remove (⌘K)
                 Button {
                     isPresentingHyperlinkSheet = true
                 } label: {
@@ -368,6 +391,7 @@ public struct RichTextFormattingBar: View {
                         .foregroundStyle(.blue)
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut("k", modifiers: .command)
 
                 if controller.hasLinkAtSelection {
                     Button {
@@ -411,9 +435,21 @@ public struct RichTextFormattingBar: View {
         }
     }
 
-    private func commitChanges() {
-        var updated = element
+    private func commitChanges(isAutoCommitFromBackdrop: Bool = false) {
+        guard !hasFinalizedEdit else { return }
+        hasFinalizedEdit = true
+
         let latest = controller.currentAttributedString()
+        let latestTrimmed = latest.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let originalTrimmed = element.plainTextPreview.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // If user created a brand-new empty text box and tapped outside without typing, discard the empty stub cleanly.
+        if isAutoCommitFromBackdrop && latestTrimmed.isEmpty && originalTrimmed.isEmpty {
+            onDelete()
+            return
+        }
+
+        var updated = element
         updated.updateAttributedString(latest)
         updated.backgroundColorHex = backgroundColorHex
         updated.borderColorHex = showsBorder ? "#CBD5E1" : nil

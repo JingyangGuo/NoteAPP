@@ -126,7 +126,7 @@ public struct TagEditorSheet: View {
                 }
             }
         }
-        .frame(minWidth: 460, minHeight: 460)
+        .adaptiveSheetFrame(idealWidth: 460, idealHeight: 460)
     }
 
     private func cleanedTag(_ raw: String) -> String {

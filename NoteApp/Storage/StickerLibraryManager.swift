@@ -454,6 +454,12 @@ public final class StickerLibraryManager {
 
     // MARK: - Manifest Persistence
 
+    /// Reloads custom sticker metadata from disk and clears cached sticker bitmaps (used after backup restore).
+    public func reloadFromDisk() {
+        cache.removeAllObjects()
+        loadManifest()
+    }
+
     private func loadManifest() {
         guard let data = try? Data(contentsOf: manifestURL),
               let decoded = try? JSONDecoder().decode([CustomStickerItem].self, from: data) else {
