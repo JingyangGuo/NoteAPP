@@ -1,6 +1,17 @@
 import SwiftUI
 import SwiftData
 
+private struct DeckScanPageDescriptor: Sendable {
+    let pageID: UUID
+    let elementsFileName: String
+    let isBookmarked: Bool
+}
+
+private struct DeckScanNotebookDescriptor: Sendable {
+    let notebookID: UUID
+    let pages: [DeckScanPageDescriptor]
+}
+
 private struct NotebookReviewSummary: Identifiable {
     let notebook: Notebook
     let totalStudyCards: Int
@@ -26,6 +37,7 @@ public struct StudyDashboardView: View {
     @State private var recallStore = ActiveRecallStore.shared
     @State private var reviewSummaries: [NotebookReviewSummary] = []
     @State private var isScanningDecks: Bool = false
+    @State private var scanDecksTask: Task<Void, Never>?
     @State private var activeRecallNotebook: Notebook?
     @State private var activeRecallDueOnly: Bool = true
 
@@ -73,13 +85,19 @@ public struct StudyDashboardView: View {
 
                 if metrics.tier == .compact || metrics.tier == .narrow {
                     VStack(spacing: 18) {
-                        pomodoroFocusCard
+                        PomodoroTimerCardView(
+                            notebooks: notebooks,
+                            onOpenNotebook: onOpenNotebook
+                        )
                         weeklyChartAndMasteryCard
                     }
                 } else {
                     HStack(alignment: .top, spacing: 18) {
-                        pomodoroFocusCard
-                            .frame(maxWidth: .infinity)
+                        PomodoroTimerCardView(
+                            notebooks: notebooks,
+                            onOpenNotebook: onOpenNotebook
+                        )
+                        .frame(maxWidth: .infinity)
                         weeklyChartAndMasteryCard
                             .frame(maxWidth: .infinity)
                     }
@@ -93,6 +111,9 @@ public struct StudyDashboardView: View {
         .background(Color(uiColor: .systemGroupedBackground))
         .onAppear {
             scanReviewDecks()
+        }
+        .onDisappear {
+            scanDecksTask?.cancel()
         }
         .onChange(of: notebooks.count) { _, _ in
             scanReviewDecks()
@@ -174,197 +195,6 @@ public struct StudyDashboardView: View {
         }
         .padding(14)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    // MARK: - Live Pomodoro Focus Card
-
-    private var pomodoroFocusCard: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Label("番茄专注计时器", systemImage: "timer")
-                    .font(.headline)
-                Spacer()
-                Menu {
-                    ForEach([30, 45, 60, 90, 120], id: \.self) { goal in
-                        Button {
-                            focusStore.dailyGoalMinutes = goal
-                        } label: {
-                            HStack {
-                                Text("每日目标：\(goal) 分钟")
-                                if focusStore.dailyGoalMinutes == goal {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    Label("目标 \(focusStore.dailyGoalMinutes)m", systemImage: "target")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-            }
-
-            // Preset pills
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(FocusTimerPreset.allCases) { preset in
-                        let isSelected = (focusStore.selectedPreset == preset)
-                        Button {
-                            focusStore.selectPreset(preset)
-                        } label: {
-                            Text(preset.displayName)
-                                .font(.caption.weight(isSelected ? .semibold : .regular))
-                                .foregroundStyle(isSelected ? .white : .primary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(
-                                    Capsule()
-                                        .fill(isSelected ? (preset.isBreak ? Color.teal : Color.accentColor) : Color.secondary.opacity(0.14))
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(focusStore.isTimerRunning || focusStore.isTimerPaused)
-                    }
-                }
-            }
-
-            // Circular ring countdown
-            HStack(spacing: 20) {
-                ZStack {
-                    Circle()
-                        .stroke(Color.secondary.opacity(0.16), lineWidth: 10)
-                    Circle()
-                        .trim(from: 0, to: CGFloat(focusStore.timerProgress))
-                        .stroke(
-                            focusStore.selectedPreset.isBreak ? Color.teal : Color.accentColor,
-                            style: StrokeStyle(lineWidth: 10, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(-90))
-                        .animation(.linear(duration: 0.35), value: focusStore.timerProgress)
-
-                    VStack(spacing: 3) {
-                        Text(focusStore.formattedRemainingTime)
-                            .font(.system(size: 28, weight: .bold, design: .rounded).monospacedDigit())
-                        Text(focusStore.isTimerRunning ? "专注中" : (focusStore.isTimerPaused ? "已暂停" : focusStore.selectedPreset.displayName))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .frame(width: 128, height: 128)
-
-                VStack(alignment: .leading, spacing: 10) {
-                    // Linked notebook selector
-                    Menu {
-                        Button("不限定笔记本（通用学习）") {
-                            focusStore.linkedNotebookID = nil
-                            focusStore.linkedNotebookTitle = nil
-                        }
-                        ForEach(notebooks) { nb in
-                            Button("《\(nb.title)》") {
-                                focusStore.linkedNotebookID = nb.id
-                                focusStore.linkedNotebookTitle = nb.title
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "book.closed.fill")
-                                .font(.caption)
-                                .foregroundStyle(Color.accentColor)
-                            Text(focusStore.linkedNotebookTitle.map { "绑定：《\($0)》" } ?? "选择专注笔记本（可选）")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer(minLength: 2)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
-                    }
-
-                    // Primary Start / Pause / Resume controls
-                    HStack(spacing: 8) {
-                        if focusStore.isTimerRunning {
-                            Button {
-                                focusStore.pauseTimer()
-                            } label: {
-                                Label("暂停", systemImage: "pause.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.orange)
-
-                            Button {
-                                focusStore.finishEarlyAndLog()
-                            } label: {
-                                Label("结算", systemImage: "checkmark")
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            .buttonStyle(.bordered)
-                        } else if focusStore.isTimerPaused {
-                            Button {
-                                focusStore.resumeTimer()
-                            } label: {
-                                Label("继续", systemImage: "play.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-
-                            Button {
-                                focusStore.finishEarlyAndLog()
-                            } label: {
-                                Text("结算")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .buttonStyle(.bordered)
-
-                            Button(role: .destructive) {
-                                focusStore.resetTimer()
-                            } label: {
-                                Image(systemName: "arrow.counterclockwise")
-                            }
-                            .buttonStyle(.bordered)
-                        } else {
-                            Button {
-                                focusStore.startTimer()
-                            } label: {
-                                Label("开始专注", systemImage: "play.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(focusStore.selectedPreset.isBreak ? .teal : .accentColor)
-                        }
-                    }
-
-                    if let linkedID = focusStore.linkedNotebookID,
-                       let linkedNb = notebooks.first(where: { $0.id == linkedID }) {
-                        Button {
-                            onOpenNotebook(linkedNb, nil)
-                        } label: {
-                            Label("直接打开《\(linkedNb.title)》边写边计时", systemImage: "pencil.and.scribble")
-                                .font(.caption.weight(.medium))
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(Color.accentColor)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            if let banner = focusStore.lastCompletionBanner {
-                Label(banner, systemImage: "checkmark.circle.fill")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.green)
-            }
-        }
-        .padding(16)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     // MARK: - 7-Day Focus Bar Chart & Mastery Breakdown
@@ -600,46 +430,82 @@ public struct StudyDashboardView: View {
         }
     }
 
-    // MARK: - Deck Aggregation
+    // MARK: - Deck Aggregation (Off-Main-Thread Disk Scan)
 
     private func scanReviewDecks() {
+        scanDecksTask?.cancel()
         isScanningDecks = true
-        let storage = NoteStorageManager.shared
+
         let activeList = notebooks.filter { $0.deletedAt == nil }
-
-        var built: [NotebookReviewSummary] = []
-        for nb in activeList {
-            var studyCards = 0
-            var due = 0
-            var mastered = 0
-            var shaky = 0
-            var forgotten = 0
-            var totalTapes = 0
-
-            for page in nb.sortedPages {
-                let overlay = storage.loadOverlayState(for: page.id, in: nb.id, fileName: page.elementsFileName)
-                let tapeCount = overlay.tapes.count
-                totalTapes += tapeCount
-                guard tapeCount > 0 || page.isBookmarked else { continue }
-
-                studyCards += 1
-                if recallStore.isDue(pageID: page.id) {
-                    due += 1
+        let notebookMap = Dictionary(activeList.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let descriptors: [DeckScanNotebookDescriptor] = activeList.map { nb in
+            let pageDescs = nb.pages
+                .filter { $0.deletedAt == nil }
+                .map {
+                    DeckScanPageDescriptor(
+                        pageID: $0.id,
+                        elementsFileName: $0.elementsFileName,
+                        isBookmarked: $0.isBookmarked
+                    )
                 }
-                if let rec = recallStore.record(for: page.id) {
-                    switch rec.lastGrade {
-                    case .mastered: mastered += 1
-                    case .shaky: shaky += 1
-                    case .forgotten: forgotten += 1
+            return DeckScanNotebookDescriptor(notebookID: nb.id, pages: pageDescs)
+        }
+
+        scanDecksTask = Task {
+            // Scan elements.json tape counts completely off @MainActor
+            let scannedByNotebook = await Task.detached(priority: .userInitiated) { () -> [(UUID, [UUID], Int)] in
+                let storage = NoteStorageManager.shared
+                var rows: [(UUID, [UUID], Int)] = []
+                for nb in descriptors {
+                    if Task.isCancelled { return [] }
+                    var studyCardPageIDs: [UUID] = []
+                    var totalTapes = 0
+                    for page in nb.pages {
+                        let overlay = storage.loadOverlayState(
+                            for: page.pageID,
+                            in: nb.notebookID,
+                            fileName: page.elementsFileName
+                        )
+                        let tapeCount = overlay.tapes.count
+                        totalTapes += tapeCount
+                        if tapeCount > 0 || page.isBookmarked {
+                            studyCardPageIDs.append(page.pageID)
+                        }
+                    }
+                    if !studyCardPageIDs.isEmpty {
+                        rows.append((nb.notebookID, studyCardPageIDs, totalTapes))
                     }
                 }
-            }
+                return rows
+            }.value
 
-            if studyCards > 0 {
+            guard !Task.isCancelled else { return }
+
+            var built: [NotebookReviewSummary] = []
+            for (nbID, cardPageIDs, totalTapes) in scannedByNotebook {
+                guard let nb = notebookMap[nbID] else { continue }
+                var due = 0
+                var mastered = 0
+                var shaky = 0
+                var forgotten = 0
+
+                for pageID in cardPageIDs {
+                    if recallStore.isDue(pageID: pageID) {
+                        due += 1
+                    }
+                    if let rec = recallStore.record(for: pageID) {
+                        switch rec.lastGrade {
+                        case .mastered: mastered += 1
+                        case .shaky: shaky += 1
+                        case .forgotten: forgotten += 1
+                        }
+                    }
+                }
+
                 built.append(
                     NotebookReviewSummary(
                         notebook: nb,
-                        totalStudyCards: studyCards,
+                        totalStudyCards: cardPageIDs.count,
                         dueCount: due,
                         masteredCount: mastered,
                         shakyCount: shaky,
@@ -648,12 +514,206 @@ public struct StudyDashboardView: View {
                     )
                 )
             }
-        }
 
-        reviewSummaries = built.sorted { lhs, rhs in
-            if lhs.dueCount != rhs.dueCount { return lhs.dueCount > rhs.dueCount }
-            return lhs.totalStudyCards > rhs.totalStudyCards
+            reviewSummaries = built.sorted { lhs, rhs in
+                if lhs.dueCount != rhs.dueCount { return lhs.dueCount > rhs.dueCount }
+                return lhs.totalStudyCards > rhs.totalStudyCards
+            }
+            isScanningDecks = false
         }
-        isScanningDecks = false
+    }
+}
+
+// MARK: - Isolated Pomodoro Timer Card (Prevents 1Hz Countdown Ticks from Re-Rendering Full Study Dashboard)
+
+private struct PomodoroTimerCardView: View {
+    let notebooks: [Notebook]
+    let onOpenNotebook: (Notebook, NotePage?) -> Void
+
+    @State private var focusStore = StudyFocusStore.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Label("番茄专注计时器", systemImage: "timer")
+                    .font(.headline)
+                Spacer()
+                Menu {
+                    ForEach([30, 45, 60, 90, 120], id: \.self) { goal in
+                        Button {
+                            focusStore.dailyGoalMinutes = goal
+                        } label: {
+                            HStack {
+                                Text("每日目标：\(goal) 分钟")
+                                if focusStore.dailyGoalMinutes == goal {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("目标 \(focusStore.dailyGoalMinutes)m", systemImage: "target")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(FocusTimerPreset.allCases) { preset in
+                        let isSelected = (focusStore.selectedPreset == preset)
+                        Button {
+                            focusStore.selectPreset(preset)
+                        } label: {
+                            Text(preset.displayName)
+                                .font(.caption.weight(isSelected ? .semibold : .regular))
+                                .foregroundStyle(isSelected ? .white : .primary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    Capsule()
+                                        .fill(isSelected ? (preset.isBreak ? Color.teal : Color.accentColor) : Color.secondary.opacity(0.14))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(focusStore.isTimerRunning || focusStore.isTimerPaused)
+                    }
+                }
+            }
+
+            HStack(spacing: 20) {
+                ZStack {
+                    Circle()
+                        .stroke(Color.secondary.opacity(0.16), lineWidth: 10)
+                    Circle()
+                        .trim(from: 0, to: CGFloat(focusStore.timerProgress))
+                        .stroke(
+                            focusStore.selectedPreset.isBreak ? Color.teal : Color.accentColor,
+                            style: StrokeStyle(lineWidth: 10, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(-90))
+                        .animation(.linear(duration: 0.35), value: focusStore.timerProgress)
+
+                    VStack(spacing: 3) {
+                        Text(focusStore.formattedRemainingTime)
+                            .font(.system(size: 28, weight: .bold, design: .rounded).monospacedDigit())
+                        Text(focusStore.isTimerRunning ? "专注中" : (focusStore.isTimerPaused ? "已暂停" : focusStore.selectedPreset.displayName))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 128, height: 128)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Menu {
+                        Button("不限定笔记本（通用学习）") {
+                            focusStore.linkedNotebookID = nil
+                            focusStore.linkedNotebookTitle = nil
+                        }
+                        ForEach(notebooks) { nb in
+                            Button("《\(nb.title)》") {
+                                focusStore.linkedNotebookID = nb.id
+                                focusStore.linkedNotebookTitle = nb.title
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "book.closed.fill")
+                                .font(.caption)
+                                .foregroundStyle(Color.accentColor)
+                            Text(focusStore.linkedNotebookTitle.map { "绑定：《\($0)》" } ?? "选择专注笔记本（可选）")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    HStack(spacing: 8) {
+                        if focusStore.isTimerRunning {
+                            Button {
+                                focusStore.pauseTimer()
+                            } label: {
+                                Label("暂停", systemImage: "pause.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+
+                            Button {
+                                focusStore.finishEarlyAndLog()
+                            } label: {
+                                Label("结算", systemImage: "checkmark")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                        } else if focusStore.isTimerPaused {
+                            Button {
+                                focusStore.resumeTimer()
+                            } label: {
+                                Label("继续", systemImage: "play.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+
+                            Button {
+                                focusStore.finishEarlyAndLog()
+                            } label: {
+                                Text("结算")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+
+                            Button(role: .destructive) {
+                                focusStore.resetTimer()
+                            } label: {
+                                Image(systemName: "arrow.counterclockwise")
+                            }
+                            .buttonStyle(.bordered)
+                        } else {
+                            Button {
+                                focusStore.startTimer()
+                            } label: {
+                                Label("开始专注", systemImage: "play.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(focusStore.selectedPreset.isBreak ? .teal : .accentColor)
+                        }
+                    }
+
+                    if let linkedID = focusStore.linkedNotebookID,
+                       let linkedNb = notebooks.first(where: { $0.id == linkedID }) {
+                        Button {
+                            onOpenNotebook(linkedNb, nil)
+                        } label: {
+                            Label("直接打开《\(linkedNb.title)》边写边计时", systemImage: "pencil.and.scribble")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if let banner = focusStore.lastCompletionBanner {
+                Label(banner, systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.green)
+            }
+        }
+        .padding(16)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }

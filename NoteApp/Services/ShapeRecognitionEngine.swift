@@ -58,29 +58,54 @@ public enum ShapeRecognitionEngine {
 
     // MARK: - Stroke Extraction
 
-    private static func extractPoints(from stroke: PKStroke) -> [CGPoint] {
+    private static func extractPoints(from stroke: PKStroke, maxSamples: Int = 256) -> [CGPoint] {
         let path = stroke.path
-        guard path.count >= 2 else { return [] }
-        var pts: [CGPoint] = []
-        pts.reserveCapacity(path.count)
+        let count = path.count
+        guard count >= 2 else { return [] }
+
         let t = stroke.transform
-        for idx in 0..<path.count {
-            pts.append(path[idx].location.applying(t))
+        let strideStep = max(1, count / max(2, maxSamples))
+        var pts: [CGPoint] = []
+        pts.reserveCapacity(min(count, maxSamples + 2))
+
+        var idx = 0
+        while idx < count {
+            let pt = path[idx].location.applying(t)
+            if pt.x.isFinite && pt.y.isFinite {
+                pts.append(pt)
+            }
+            idx += strideStep
+        }
+        let lastPt = path[count - 1].location.applying(t)
+        if lastPt.x.isFinite && lastPt.y.isFinite && pts.last != lastPt {
+            pts.append(lastPt)
         }
         return pts
     }
 
     private static func averageStrokeSize(of stroke: PKStroke) -> CGSize {
         let path = stroke.path
-        guard path.count > 0 else { return CGSize(width: 4, height: 4) }
+        let count = path.count
+        guard count > 0 else { return CGSize(width: 4, height: 4) }
+        let strideStep = max(1, count / 128)
         var totalW: CGFloat = 0
         var totalH: CGFloat = 0
-        for idx in 0..<path.count {
-            totalW += path[idx].size.width
-            totalH += path[idx].size.height
+        var samples: CGFloat = 0
+        var idx = 0
+        while idx < count {
+            let size = path[idx].size
+            if size.width.isFinite && size.height.isFinite {
+                totalW += size.width
+                totalH += size.height
+                samples += 1
+            }
+            idx += strideStep
         }
-        let count = CGFloat(path.count)
-        return CGSize(width: max(2, totalW / count), height: max(2, totalH / count))
+        guard samples > 0 else { return CGSize(width: 4, height: 4) }
+        return CGSize(
+            width: max(2, min(80, totalW / samples)),
+            height: max(2, min(80, totalH / samples))
+        )
     }
 
     // MARK: - Geometric Classification
@@ -296,27 +321,44 @@ public enum ShapeRecognitionEngine {
         return hypot(p.x - (a.x + t * vx), p.y - (a.y + t * vy))
     }
 
+    /// Iterative stack-based Douglas-Peucker simplification (zero recursion stack overflow or O(N²) array slicing).
     private static func rdpSimplify(_ points: [CGPoint], epsilon: CGFloat) -> [CGPoint] {
-        guard points.count > 2 else { return points }
-        guard let first = points.first, let last = points.last else { return points }
+        let n = points.count
+        guard n > 2 else { return points }
 
-        var maxDist: CGFloat = 0
-        var maxIndex = 0
-        for idx in 1..<(points.count - 1) {
-            let d = distanceFromPoint(points[idx], toSegmentA: first, b: last)
-            if d > maxDist {
-                maxDist = d
-                maxIndex = idx
+        var keep = [Bool](repeating: false, count: n)
+        keep[0] = true
+        keep[n - 1] = true
+
+        var stack: [(Int, Int)] = [(0, n - 1)]
+        while let (startIdx, endIdx) = stack.popLast() {
+            guard endIdx - startIdx > 1 else { continue }
+            let a = points[startIdx]
+            let b = points[endIdx]
+
+            var maxDist: CGFloat = 0
+            var maxIndex = startIdx
+            for idx in (startIdx + 1)..<endIdx {
+                let d = distanceFromPoint(points[idx], toSegmentA: a, b: b)
+                if d > maxDist {
+                    maxDist = d
+                    maxIndex = idx
+                }
+            }
+
+            if maxDist > epsilon && maxIndex > startIdx && maxIndex < endIdx {
+                keep[maxIndex] = true
+                stack.append((startIdx, maxIndex))
+                stack.append((maxIndex, endIdx))
             }
         }
 
-        if maxDist > epsilon {
-            let left = rdpSimplify(Array(points[0...maxIndex]), epsilon: epsilon)
-            let right = rdpSimplify(Array(points[maxIndex..<points.count]), epsilon: epsilon)
-            return Array(left.dropLast()) + right
-        } else {
-            return [first, last]
+        var result: [CGPoint] = []
+        result.reserveCapacity(n)
+        for idx in 0..<n where keep[idx] {
+            result.append(points[idx])
         }
+        return result
     }
 
     private static func deduplicateClosedCorners(_ simplified: [CGPoint], minCornerDist: CGFloat) -> [CGPoint] {

@@ -244,7 +244,7 @@ public struct BatchMoveOrCopyPagesSheet: View {
             try modelContext.save()
 
             for page in createdPages {
-                PageThumbnailGenerator.generateAndSaveThumbnail(for: page)
+                PageThumbnailGenerator.generateAndSaveThumbnailInBackground(for: page)
             }
 
             HapticFeedbackEngine.shared.tapePathCompleted(at: .zero)

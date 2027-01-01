@@ -176,6 +176,9 @@ public final class CanvasViewModel {
     private var thumbnailTask: Task<Void, Never>?
     private var ocrIndexTask: Task<Void, Never>?
     private var tapeAutoRehideTasks: [UUID: Task<Void, Never>] = [:]
+    private var hasUnsavedDrawingChanges: Bool = false
+    private var hasUnsavedOverlayChanges: Bool = false
+    private var hasPendingThumbnailRefresh: Bool = false
 
     public init(storage: NoteStorageManager = .shared) {
         self.storage = storage
@@ -184,11 +187,11 @@ public final class CanvasViewModel {
     // MARK: - Computed Properties
 
     public var canUndo: Bool {
-        !editUndoOrder.isEmpty || canUndoInk || canUndoOverlay
+        canUndoInk || canUndoOverlay
     }
 
     public var canRedo: Bool {
-        !editRedoOrder.isEmpty || canRedoInk || canRedoOverlay
+        canRedoInk || canRedoOverlay
     }
 
     public var hasAnyStudyTapes: Bool {
@@ -219,6 +222,12 @@ public final class CanvasViewModel {
 
         flushPendingSavesImmediately()
         cancelAllTapeRehideTasks()
+        ocrIndexTask?.cancel()
+        ocrIndexTask = nil
+        preGestureOverlaySnapshot = nil
+        hasUnsavedDrawingChanges = false
+        hasUnsavedOverlayChanges = false
+        hasPendingThumbnailRefresh = false
 
         activePage = page
         pageID = page.id
@@ -255,11 +264,16 @@ public final class CanvasViewModel {
     }
 
     /// Immediately persists pending debounced changes (call before page switch or app backgrounding).
+    /// Skips redundant disk I/O and thumbnail rasterization when the current page has no unsaved edits.
     public func flushPendingSavesImmediately() {
         drawingSaveTask?.cancel()
+        drawingSaveTask = nil
         overlaySaveTask?.cancel()
+        overlaySaveTask = nil
         thumbnailTask?.cancel()
+        thumbnailTask = nil
 
+        guard hasUnsavedDrawingChanges || hasUnsavedOverlayChanges || hasPendingThumbnailRefresh else { return }
         guard let page = activePage, let notebookID else { return }
 
         let drawingCopy = currentDrawing
@@ -268,17 +282,46 @@ public final class CanvasViewModel {
         let drawingFile = page.drawingFileName
         let elementsFile = page.elementsFileName
 
-        try? storage.saveDrawing(drawingCopy, for: pageID, in: notebookID, fileName: drawingFile)
-        try? storage.saveOverlayState(overlayCopy, for: pageID, in: notebookID, fileName: elementsFile)
-        storage.cleanupUnusedMediaFiles(for: pageID, in: notebookID, keeping: overlayCopy.referencedMediaFileNames)
+        if hasUnsavedDrawingChanges {
+            try? storage.saveDrawing(drawingCopy, for: pageID, in: notebookID, fileName: drawingFile)
+            hasUnsavedDrawingChanges = false
+        }
+        if hasUnsavedOverlayChanges {
+            try? storage.saveOverlayState(overlayCopy, for: pageID, in: notebookID, fileName: elementsFile)
+            storage.cleanupUnusedMediaFiles(for: pageID, in: notebookID, keeping: overlayCopy.referencedMediaFileNames)
+            hasUnsavedOverlayChanges = false
+        }
+        let now = Date()
+        page.updatedAt = now
+        page.notebook?.updatedAt = now
+        storage.invalidateThumbnailCache(
+            for: pageID,
+            in: notebookID,
+            fileName: page.thumbnailFileName,
+            removeDiskFile: false
+        )
         PageThumbnailGenerator.generateAndSaveThumbnail(
             for: page,
             drawing: drawingCopy,
             overlayState: overlayCopy,
             storage: storage
         )
+        hasPendingThumbnailRefresh = false
         thumbnailRefreshToken = UUID()
-        lastSavedAt = Date()
+        lastSavedAt = now
+    }
+
+    /// Cancels all background debounce/OCR/auto-rehide tasks cleanly on workspace teardown.
+    public func cancelAllPendingTasks() {
+        drawingSaveTask?.cancel()
+        drawingSaveTask = nil
+        overlaySaveTask?.cancel()
+        overlaySaveTask = nil
+        thumbnailTask?.cancel()
+        thumbnailTask = nil
+        ocrIndexTask?.cancel()
+        ocrIndexTask = nil
+        cancelAllTapeRehideTasks()
     }
 
     // MARK: - Ink Synchronization
@@ -292,6 +335,8 @@ public final class CanvasViewModel {
         currentDrawing = newDrawing
         canUndoInk = canUndo
         canRedoInk = canRedo
+        hasUnsavedDrawingChanges = true
+        hasPendingThumbnailRefresh = true
         if recordUndoEntry {
             editUndoOrder.append(.ink)
             editRedoOrder.removeAll()
@@ -327,6 +372,8 @@ public final class CanvasViewModel {
         }
 
         overlayState = updated
+        hasUnsavedOverlayChanges = true
+        hasPendingThumbnailRefresh = true
         scheduleOverlaySave()
     }
 
@@ -355,6 +402,8 @@ public final class CanvasViewModel {
         editUndoOrder.append(.overlay)
         editRedoOrder.removeAll()
         syncOverlayUndoFlags()
+        hasUnsavedOverlayChanges = true
+        hasPendingThumbnailRefresh = true
         scheduleOverlaySave()
     }
 
@@ -792,66 +841,52 @@ public final class CanvasViewModel {
     // MARK: - Unified Undo / Redo
 
     public func performUndo() {
-        let preferredSource = editUndoOrder.popLast()
+        while let preferredSource = editUndoOrder.popLast() {
+            switch preferredSource {
+            case .overlay:
+                if performOverlayUndo() {
+                    editRedoOrder.append(.overlay)
+                    return
+                }
+            case .ink:
+                if canUndoInk {
+                    pendingInkUndoToken = UUID()
+                    editRedoOrder.append(.ink)
+                    return
+                }
+            }
+        }
 
-        switch preferredSource {
-        case .overlay:
-            if performOverlayUndo() {
-                editRedoOrder.append(.overlay)
-                return
-            }
-            if canUndoInk {
-                pendingInkUndoToken = UUID()
-                editRedoOrder.append(.ink)
-            }
-        case .ink:
-            if canUndoInk {
-                pendingInkUndoToken = UUID()
-                editRedoOrder.append(.ink)
-                return
-            }
-            if performOverlayUndo() {
-                editRedoOrder.append(.overlay)
-            }
-        case nil:
-            if canUndoInk {
-                pendingInkUndoToken = UUID()
-                editRedoOrder.append(.ink)
-            } else if performOverlayUndo() {
-                editRedoOrder.append(.overlay)
-            }
+        if canUndoInk {
+            pendingInkUndoToken = UUID()
+            editRedoOrder.append(.ink)
+        } else if performOverlayUndo() {
+            editRedoOrder.append(.overlay)
         }
     }
 
     public func performRedo() {
-        let preferredSource = editRedoOrder.popLast()
+        while let preferredSource = editRedoOrder.popLast() {
+            switch preferredSource {
+            case .overlay:
+                if performOverlayRedo() {
+                    editUndoOrder.append(.overlay)
+                    return
+                }
+            case .ink:
+                if canRedoInk {
+                    pendingInkRedoToken = UUID()
+                    editUndoOrder.append(.ink)
+                    return
+                }
+            }
+        }
 
-        switch preferredSource {
-        case .overlay:
-            if performOverlayRedo() {
-                editUndoOrder.append(.overlay)
-                return
-            }
-            if canRedoInk {
-                pendingInkRedoToken = UUID()
-                editUndoOrder.append(.ink)
-            }
-        case .ink:
-            if canRedoInk {
-                pendingInkRedoToken = UUID()
-                editUndoOrder.append(.ink)
-                return
-            }
-            if performOverlayRedo() {
-                editUndoOrder.append(.overlay)
-            }
-        case nil:
-            if canRedoInk {
-                pendingInkRedoToken = UUID()
-                editUndoOrder.append(.ink)
-            } else if performOverlayRedo() {
-                editUndoOrder.append(.overlay)
-            }
+        if canRedoInk {
+            pendingInkRedoToken = UUID()
+            editUndoOrder.append(.ink)
+        } else if performOverlayRedo() {
+            editUndoOrder.append(.overlay)
         }
     }
 
@@ -860,6 +895,8 @@ public final class CanvasViewModel {
         guard let previous = overlayUndoStack.popLast() else { return false }
         overlayRedoStack.append(overlayState)
         overlayState = previous
+        hasUnsavedOverlayChanges = true
+        hasPendingThumbnailRefresh = true
         syncOverlayUndoFlags()
         scheduleOverlaySave()
         return true
@@ -870,6 +907,8 @@ public final class CanvasViewModel {
         guard let next = overlayRedoStack.popLast() else { return false }
         overlayUndoStack.append(overlayState)
         overlayState = next
+        hasUnsavedOverlayChanges = true
+        hasPendingThumbnailRefresh = true
         syncOverlayUndoFlags()
         scheduleOverlaySave()
         return true
@@ -1005,6 +1044,8 @@ public final class CanvasViewModel {
                 try? storageRef.saveDrawingData(drawingData, for: pageID, in: notebookID, fileName: drawingFile)
             }.value
 
+            guard !Task.isCancelled else { return }
+            self.hasUnsavedDrawingChanges = false
             page.updatedAt = Date()
             page.notebook?.updatedAt = Date()
             self.lastSavedAt = Date()
@@ -1016,11 +1057,17 @@ public final class CanvasViewModel {
     private func scheduleBackgroundOCRIndex(for page: NotePage) {
         let drawingSnapshot = currentDrawing
         ocrIndexTask?.cancel()
-        ocrIndexTask = Task {
+        if drawingSnapshot.strokes.isEmpty {
+            if !page.recognizedTextIndex.isEmpty {
+                page.recognizedTextIndex = ""
+            }
+            return
+        }
+        ocrIndexTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.5))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self != nil else { return }
             let recognized = await HandwritingOCRService.recognizeText(from: drawingSnapshot)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self != nil else { return }
             if page.recognizedTextIndex != recognized {
                 page.recognizedTextIndex = recognized
             }
@@ -1048,6 +1095,8 @@ public final class CanvasViewModel {
                 )
             }.value
 
+            guard !Task.isCancelled else { return }
+            self.hasUnsavedOverlayChanges = false
             page.updatedAt = Date()
             page.notebook?.updatedAt = Date()
             self.lastSavedAt = Date()
@@ -1056,20 +1105,42 @@ public final class CanvasViewModel {
     }
 
     private func scheduleThumbnailRefresh() {
-        guard let page = activePage else { return }
+        guard let page = activePage,
+              let snapshot = PageThumbnailSnapshot(page: page) else { return }
         let drawingCopy = currentDrawing
         let overlayCopy = overlayState
+        let storageRef = storage
 
+        hasPendingThumbnailRefresh = true
         thumbnailTask?.cancel()
         thumbnailTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(600))
             guard !Task.isCancelled, let self else { return }
-            PageThumbnailGenerator.generateAndSaveThumbnail(
-                for: page,
-                drawing: drawingCopy,
-                overlayState: overlayCopy,
-                storage: self.storage
-            )
+
+            await Task.detached(priority: .utility) {
+                let image = PageThumbnailGenerator.compositeThumbnail(
+                    snapshot: snapshot,
+                    drawing: drawingCopy,
+                    overlayState: overlayCopy,
+                    storage: storageRef
+                )
+                // Invalidate high-res RAM buckets right before saving so concurrent readers never hit stale disk thumb mid-composite.
+                storageRef.invalidateThumbnailCache(
+                    for: snapshot.pageID,
+                    in: snapshot.notebookID,
+                    fileName: snapshot.thumbnailFileName,
+                    removeDiskFile: false
+                )
+                try? storageRef.saveThumbnail(
+                    image,
+                    for: snapshot.pageID,
+                    in: snapshot.notebookID,
+                    fileName: snapshot.thumbnailFileName
+                )
+            }.value
+
+            guard !Task.isCancelled else { return }
+            self.hasPendingThumbnailRefresh = false
             self.thumbnailRefreshToken = UUID()
         }
     }

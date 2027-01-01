@@ -21,6 +21,9 @@ public struct ActiveRecallDeckSheet: View {
     @State private var isSessionFinished: Bool = false
     @State private var sessionStartedAt: Date = Date()
     @State private var lastScheduledHint: String? = nil
+    @State private var isLoadingDeckOrCard: Bool = false
+    @State private var deckLoadTask: Task<Void, Never>?
+    @State private var cardRenderTask: Task<Void, Never>?
 
     public init(
         notebook: Notebook,
@@ -40,7 +43,16 @@ public struct ActiveRecallDeckSheet: View {
     public var body: some View {
         NavigationStack {
             Group {
-                if deckQueue.isEmpty {
+                if isLoadingDeckOrCard && deckQueue.isEmpty {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("正在加载闪卡遮挡复习队列…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(uiColor: .systemGroupedBackground))
+                } else if deckQueue.isEmpty {
                     ContentUnavailableView(
                         "暂无可复习页面",
                         systemImage: "brain.head.profile",
@@ -71,6 +83,10 @@ public struct ActiveRecallDeckSheet: View {
             }
             .onAppear {
                 buildInitialDeck()
+            }
+            .onDisappear {
+                deckLoadTask?.cancel()
+                cardRenderTask?.cancel()
             }
         }
         .adaptiveSheetFrame(idealWidth: 740, idealHeight: 620)
@@ -164,10 +180,11 @@ public struct ActiveRecallDeckSheet: View {
                                     .frame(width: max(20, bbox.width * scaleX), height: max(20, bbox.height * scaleY))
                                     .position(x: bbox.midX * scaleX, y: bbox.midY * scaleY)
                                     .onTapGesture {
+                                        var updatedRevealed = !tape.isRevealed
                                         withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
-                                            _ = overlayForCurrentCard.toggleTape(id: tape.id)
+                                            updatedRevealed = overlayForCurrentCard.toggleTape(id: tape.id) ?? !tape.isRevealed
                                         }
-                                        HapticFeedbackEngine.shared.studyTapeToggled(isRevealed: !tape.isRevealed, at: .zero)
+                                        HapticFeedbackEngine.shared.studyTapeToggled(isRevealed: updatedRevealed, at: .zero)
                                     }
                             }
                         }
@@ -278,62 +295,102 @@ public struct ActiveRecallDeckSheet: View {
     // MARK: - Deck Loading & Grading Logic
 
     private func buildInitialDeck() {
-        let storage = NoteStorageManager.shared
+        deckLoadTask?.cancel()
+        cardRenderTask?.cancel()
+
         let allPages = notebook.sortedPages
-        var prioritized: [NotePage] = []
-
-        for page in allPages {
-            let overlay = storage.loadOverlayState(for: page.id, in: notebook.id, fileName: page.elementsFileName)
-            if !overlay.tapes.isEmpty || page.isBookmarked {
-                prioritized.append(page)
-            }
+        let notebookID = notebook.id
+        let descriptors: [(id: UUID, elementsFileName: String, isBookmarked: Bool)] = allPages.map {
+            ($0.id, $0.elementsFileName, $0.isBookmarked)
         }
+        isLoadingDeckOrCard = true
 
-        let baseDeck = prioritized.isEmpty ? allPages : prioritized
-        if onlyDueCards {
-            let dueOnly = baseDeck.filter { recallStore.isDue(pageID: $0.id) }
-            deckQueue = dueOnly.isEmpty ? baseDeck : dueOnly
-        } else {
-            // Sort due cards ahead of already-scheduled future cards
-            deckQueue = baseDeck.sorted { lhs, rhs in
-                let lDue = recallStore.isDue(pageID: lhs.id)
-                let rDue = recallStore.isDue(pageID: rhs.id)
-                if lDue != rDue { return lDue }
-                return lhs.pageIndex < rhs.pageIndex
+        deckLoadTask = Task {
+            let prioritizedIDs = await Task.detached(priority: .userInitiated) { () -> Set<UUID> in
+                let storage = NoteStorageManager.shared
+                var matched = Set<UUID>()
+                for item in descriptors {
+                    if Task.isCancelled { return [] }
+                    if item.isBookmarked {
+                        matched.insert(item.id)
+                        continue
+                    }
+                    let overlay = storage.loadOverlayState(for: item.id, in: notebookID, fileName: item.elementsFileName)
+                    if !overlay.tapes.isEmpty {
+                        matched.insert(item.id)
+                    }
+                }
+                return matched
+            }.value
+
+            guard !Task.isCancelled else { return }
+
+            let prioritized = allPages.filter { prioritizedIDs.contains($0.id) }
+            let baseDeck = prioritized.isEmpty ? allPages : prioritized
+            if onlyDueCards {
+                let dueOnly = baseDeck.filter { recallStore.isDue(pageID: $0.id) }
+                deckQueue = dueOnly.isEmpty ? baseDeck : dueOnly
+            } else {
+                // Sort due cards ahead of already-scheduled future cards
+                deckQueue = baseDeck.sorted { lhs, rhs in
+                    let lDue = recallStore.isDue(pageID: lhs.id)
+                    let rDue = recallStore.isDue(pageID: rhs.id)
+                    if lDue != rDue { return lDue }
+                    return lhs.pageIndex < rhs.pageIndex
+                }
             }
+            currentIndex = 0
+            sessionCounts = [:]
+            isSessionFinished = false
+            sessionStartedAt = Date()
+            lastScheduledHint = nil
+            isLoadingDeckOrCard = false
+            loadCurrentCardData()
         }
-        currentIndex = 0
-        sessionCounts = [:]
-        isSessionFinished = false
-        sessionStartedAt = Date()
-        lastScheduledHint = nil
-        loadCurrentCardData()
     }
 
     private func loadCurrentCardData() {
+        cardRenderTask?.cancel()
         guard let page = currentCardPage, let snapshot = PageThumbnailSnapshot(page: page) else {
             baseImageWithoutTapes = nil
             overlayForCurrentCard = .empty
             return
         }
 
-        let storage = NoteStorageManager.shared
-        let drawing = storage.loadDrawing(for: page.id, in: notebook.id, fileName: page.drawingFileName)
-        var overlay = storage.loadOverlayState(for: page.id, in: notebook.id, fileName: page.elementsFileName)
-        // Always start every flashcard with all Study Tapes masked (opaque) for active recall!
-        overlay.setAllTapesRevealed(false)
-        overlayForCurrentCard = overlay
+        let targetPageID = page.id
+        cardRenderTask = Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> (PageOverlayState, UIImage) in
+                let storage = NoteStorageManager.shared
+                let drawing = storage.loadDrawing(
+                    for: snapshot.pageID,
+                    in: snapshot.notebookID,
+                    fileName: snapshot.drawingFileName
+                )
+                var overlay = storage.loadOverlayState(
+                    for: snapshot.pageID,
+                    in: snapshot.notebookID,
+                    fileName: snapshot.elementsFileName
+                )
+                // Always start every flashcard with all Study Tapes masked (opaque) for active recall!
+                overlay.setAllTapesRevealed(false)
 
-        // Render base page image WITHOUT tapes (tapes are overlaid interactively above)
-        var overlayWithoutTapes = overlay
-        overlayWithoutTapes.tapes = []
-        baseImageWithoutTapes = PageThumbnailGenerator.compositeThumbnail(
-            snapshot: snapshot,
-            drawing: drawing,
-            overlayState: overlayWithoutTapes,
-            maxDimension: 1200,
-            storage: storage
-        )
+                // Render base page image WITHOUT tapes (tapes are overlaid interactively above)
+                var overlayWithoutTapes = overlay
+                overlayWithoutTapes.tapes = []
+                let composited = PageThumbnailGenerator.compositeThumbnail(
+                    snapshot: snapshot,
+                    drawing: drawing,
+                    overlayState: overlayWithoutTapes,
+                    maxDimension: 1200,
+                    storage: storage
+                )
+                return (overlay, composited)
+            }.value
+
+            guard !Task.isCancelled, currentCardPage?.id == targetPageID else { return }
+            overlayForCurrentCard = result.0
+            baseImageWithoutTapes = result.1
+        }
     }
 
     private func submitGrade(_ grade: RecallMasteryGrade, for page: NotePage) {
@@ -366,19 +423,41 @@ public struct ActiveRecallDeckSheet: View {
 }
 
 /// Interactive individual tape visual rendered inside `ActiveRecallDeckSheet`.
+/// Caches its opaque CoreGraphics bitmap per geometry/style key so toggling `isRevealed`
+/// animates GPU opacity at 120Hz without re-allocating `UIGraphicsImageRenderer` on every tap.
 private struct RecallInteractiveTapeStrip: View {
     let tape: StudyTapeItem
 
+    @State private var renderedImage: UIImage?
+
     var body: some View {
         GeometryReader { proxy in
-            let image = renderSingleTape(size: proxy.size)
-            Image(uiImage: image)
-                .resizable()
-                .opacity(tape.displayOpacity)
+            let safeSize = CGSize(width: max(8, round(proxy.size.width)), height: max(8, round(proxy.size.height)))
+            let renderKey = "\(tape.id.uuidString)-\(tape.colorHex)-\(tape.pattern.rawValue)-\(Int(safeSize.width))x\(Int(safeSize.height))"
+
+            Group {
+                if let renderedImage {
+                    Image(uiImage: renderedImage)
+                        .resizable()
+                } else {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(Color(hex: tape.colorHex))
+                }
+            }
+            .opacity(tape.displayOpacity)
+            .task(id: renderKey) {
+                let targetTape = tape
+                let image = await Task.detached(priority: .userInitiated) {
+                    Self.renderSingleTape(targetTape, size: safeSize)
+                }.value
+                if !Task.isCancelled {
+                    renderedImage = image
+                }
+            }
         }
     }
 
-    private func renderSingleTape(size: CGSize) -> UIImage {
+    private nonisolated static func renderSingleTape(_ tape: StudyTapeItem, size: CGSize) -> UIImage {
         let safeSize = CGSize(width: max(8, size.width), height: max(8, size.height))
         let bbox = tape.boundingRect
         let fmt = UIGraphicsImageRendererFormat()

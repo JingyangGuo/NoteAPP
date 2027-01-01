@@ -102,6 +102,7 @@ public final class StickerLibraryManager {
     private let directoryURL: URL
     private let manifestURL: URL
     private let cache = NSCache<NSString, UIImage>()
+    private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
 
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -111,22 +112,44 @@ public final class StickerLibraryManager {
             .appendingPathComponent("CustomStickers", isDirectory: true)
         self.manifestURL = directoryURL.appendingPathComponent("manifest.json", isDirectory: false)
         try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        cache.countLimit = 60
+        cache.totalCostLimit = 25 * 1024 * 1024 // ~25 MB
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.cache.removeAllObjects()
+            }
+        }
         loadManifest()
+    }
+
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func estimatedImageCost(_ image: UIImage) -> Int {
+        max(1, Int(image.size.width * image.scale * image.size.height * image.scale) * 4)
     }
 
     // MARK: - Custom Stickers CRUD
 
     @discardableResult
     public func addCustomSticker(_ image: UIImage, name: String) throws -> CustomStickerItem {
+        let normalized = normalizedStickerImage(image, maxDimension: 1200)
         let id = UUID().uuidString
         let fileName = "\(id).png"
         let dest = directoryURL.appendingPathComponent(fileName, isDirectory: false)
-        guard let pngData = image.pngData() ?? image.jpegData(compressionQuality: 0.9) else {
+        guard let pngData = normalized.pngData() ?? normalized.jpegData(compressionQuality: 0.9) else {
             throw NoteStorageError.imageEncodingFailed
         }
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         try pngData.write(to: dest, options: [.atomic])
-        cache.setObject(image, forKey: id as NSString)
+        cache.setObject(normalized, forKey: id as NSString, cost: estimatedImageCost(normalized))
 
         let item = CustomStickerItem(
             id: id,
@@ -139,13 +162,30 @@ public final class StickerLibraryManager {
         return item
     }
 
+    private func normalizedStickerImage(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
+        let maxSide = max(image.size.width, image.size.height)
+        guard maxSide > 0 else { return image }
+        guard maxSide > maxDimension || image.imageOrientation != .up else { return image }
+        let scale = min(1.0, maxDimension / max(1, maxSide))
+        let targetSize = CGSize(
+            width: max(1, floor(image.size.width * scale)),
+            height: max(1, floor(image.size.height * scale))
+        )
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        fmt.opaque = false
+        return UIGraphicsImageRenderer(size: targetSize, format: fmt).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+    }
+
     public func loadCustomStickerImage(_ item: CustomStickerItem) -> UIImage? {
         if let cached = cache.object(forKey: item.id as NSString) {
             return cached
         }
         let url = directoryURL.appendingPathComponent(item.fileName, isDirectory: false)
         guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
-        cache.setObject(img, forKey: item.id as NSString)
+        cache.setObject(img, forKey: item.id as NSString, cost: estimatedImageCost(img))
         return img
     }
 
@@ -175,7 +215,7 @@ public final class StickerLibraryManager {
             let rect = CGRect(origin: .zero, size: size)
             drawBuiltIn(kind, in: ctx, rect: rect)
         }
-        cache.setObject(image, forKey: key)
+        cache.setObject(image, forKey: key, cost: estimatedImageCost(image))
         return image
     }
 

@@ -13,6 +13,7 @@ public struct VerticalContinuousCanvasView: View {
     public let audioProgress: Double
     public let onToggleAudioPlayback: (AudioElement, NotePage) -> Void
     public let onAppendNewPage: () -> Void
+    public var onDropPDFURL: ((URL) -> Void)?
     public let onContainerReady: (HybridCanvasContainerView) -> Void
 
     public init(
@@ -24,6 +25,7 @@ public struct VerticalContinuousCanvasView: View {
         audioProgress: Double,
         onToggleAudioPlayback: @escaping (AudioElement, NotePage) -> Void,
         onAppendNewPage: @escaping () -> Void,
+        onDropPDFURL: ((URL) -> Void)? = nil,
         onContainerReady: @escaping (HybridCanvasContainerView) -> Void
     ) {
         self.pages = pages
@@ -34,6 +36,7 @@ public struct VerticalContinuousCanvasView: View {
         self.audioProgress = audioProgress
         self.onToggleAudioPlayback = onToggleAudioPlayback
         self.onAppendNewPage = onAppendNewPage
+        self.onDropPDFURL = onDropPDFURL
         self.onContainerReady = onContainerReady
     }
 
@@ -77,6 +80,7 @@ public struct VerticalContinuousCanvasView: View {
                                         onToggleAudioPlayback: { audioElement in
                                             onToggleAudioPlayback(audioElement, page)
                                         },
+                                        onDropPDFURL: onDropPDFURL,
                                         onContainerReady: onContainerReady
                                     )
                                     .frame(width: targetPageWidth + 24, height: displayHeight + 24)
@@ -89,8 +93,7 @@ public struct VerticalContinuousCanvasView: View {
                                     ContinuousInactivePageCard(
                                         page: page,
                                         width: targetPageWidth,
-                                        height: displayHeight,
-                                        refreshToken: viewModel.thumbnailRefreshToken
+                                        height: displayHeight
                                     )
                                     .onTapGesture {
                                         viewModel.flushPendingSavesImmediately()
@@ -141,9 +144,12 @@ private struct ContinuousInactivePageCard: View {
     let page: NotePage
     let width: CGFloat
     let height: CGFloat
-    let refreshToken: UUID
 
     @State private var renderedImage: UIImage?
+
+    private var pageRenderSignature: String {
+        "\(page.id.uuidString)-\(page.updatedAt.timeIntervalSinceReferenceDate)-\(page.paperTemplateRaw)-\(page.paperColorRaw)-\(page.customTemplateID ?? "")"
+    }
 
     var body: some View {
         Group {
@@ -171,8 +177,10 @@ private struct ContinuousInactivePageCard: View {
                 .background(.ultraThinMaterial, in: Capsule())
                 .padding(12)
         }
-        .task(id: "\(page.id.uuidString)-\(refreshToken.uuidString)") {
-            renderedImage = PageThumbnailGenerator.loadOrGenerateThumbnail(for: page, maxDimension: 1100)
+        .task(id: pageRenderSignature) {
+            let loaded = await PageThumbnailGenerator.loadOrGenerateThumbnailAsync(for: page, maxDimension: 1100)
+            guard !Task.isCancelled else { return }
+            renderedImage = loaded
         }
     }
 }

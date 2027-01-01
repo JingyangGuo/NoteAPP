@@ -37,7 +37,20 @@ public final class HapticFeedbackEngine {
         canvasGenerator?.prepare()
         lightImpactGenerator?.prepare()
         mediumImpactGenerator?.prepare()
+        rigidImpactGenerator?.prepare()
         selectionGenerator?.prepare()
+    }
+
+    /// Releases view-anchored feedback generators when a canvas container leaves the window hierarchy
+    /// so torn-down canvas views can deallocate cleanly.
+    public func detach(from view: UIView) {
+        guard boundView === view || boundView == nil else { return }
+        boundView = nil
+        canvasGenerator = nil
+        lightImpactGenerator = nil
+        mediumImpactGenerator = nil
+        rigidImpactGenerator = nil
+        selectionGenerator = nil
     }
 
     // MARK: - Domain-Specific Tactile Events

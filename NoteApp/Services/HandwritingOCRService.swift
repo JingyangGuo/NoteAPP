@@ -7,6 +7,9 @@ import Vision
 /// Supports Simplified Chinese + English with accurate neural handwriting recognition.
 public enum HandwritingOCRService {
 
+    /// Maximum bitmap edge rendered for Vision OCR so stray/off-page strokes never trigger an OOM allocation.
+    private static let maxOCRBitmapDimension: CGFloat = 2048
+
     /// Recognizes handwritten text from a `PKDrawing` completely offline via Apple Vision.
     public static func recognizeText(
         from drawing: PKDrawing,
@@ -15,21 +18,31 @@ public enum HandwritingOCRService {
     ) async -> String {
         guard !drawing.strokes.isEmpty else { return "" }
 
-        let targetBounds = (bounds ?? drawing.bounds).insetBy(dx: -20, dy: -20)
+        let rawBounds = bounds ?? drawing.bounds
+        guard !rawBounds.isNull, !rawBounds.isInfinite,
+              rawBounds.origin.x.isFinite, rawBounds.origin.y.isFinite,
+              rawBounds.width.isFinite, rawBounds.height.isFinite else {
+            return ""
+        }
+
+        let targetBounds = rawBounds.insetBy(dx: -20, dy: -20)
         guard targetBounds.width > 4 && targetBounds.height > 4 else { return "" }
+
+        let longestEdge = max(targetBounds.width, targetBounds.height)
+        let effectiveScale = max(0.5, min(scale, maxOCRBitmapDimension / max(1, longestEdge)))
 
         // Render strokes in crisp light-mode contrast on solid white canvas for maximum Vision OCR accuracy.
         let image: UIImage? = await MainActor.run {
             let traits = UITraitCollection(userInterfaceStyle: .light)
             var rendered: UIImage?
             traits.performAsCurrent {
-                let inkImg = drawing.image(from: targetBounds, scale: scale)
+                let inkImg = drawing.image(from: targetBounds, scale: effectiveScale)
                 let format = UIGraphicsImageRendererFormat()
                 format.scale = 1.0
                 format.opaque = true
                 let pixelSize = CGSize(
-                    width: max(32, round(targetBounds.width * scale)),
-                    height: max(32, round(targetBounds.height * scale))
+                    width: max(32, min(maxOCRBitmapDimension, round(targetBounds.width * effectiveScale))),
+                    height: max(32, min(maxOCRBitmapDimension, round(targetBounds.height * effectiveScale)))
                 )
                 rendered = UIGraphicsImageRenderer(size: pixelSize, format: format).image { ctx in
                     UIColor.white.setFill()
@@ -83,8 +96,12 @@ public enum HandwritingOCRService {
         let padded = bbox.insetBy(dx: -24, dy: -24)
 
         let cgImage: CGImage? = await MainActor.run {
-            let scale: CGFloat = 2.0
-            let renderSize = CGSize(width: max(64, padded.width * scale), height: max(64, padded.height * scale))
+            let longestEdge = max(padded.width, padded.height)
+            let scale = max(0.5, min(2.0, maxOCRBitmapDimension / max(1, longestEdge)))
+            let renderSize = CGSize(
+                width: max(64, min(maxOCRBitmapDimension, round(padded.width * scale))),
+                height: max(64, min(maxOCRBitmapDimension, round(padded.height * scale)))
+            )
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1.0
             format.opaque = true
@@ -96,6 +113,7 @@ public enum HandwritingOCRService {
                 ctx.translateBy(x: -padded.minX, y: -padded.minY)
 
                 ctx.setStrokeColor(UIColor.black.cgColor)
+                ctx.setFillColor(UIColor.black.cgColor)
                 ctx.setLineWidth(3.8)
                 ctx.setLineCap(.round)
                 ctx.setLineJoin(.round)

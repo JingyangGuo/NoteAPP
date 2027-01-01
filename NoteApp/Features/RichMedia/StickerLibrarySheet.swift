@@ -11,6 +11,9 @@ public struct StickerLibrarySheet: View {
     @State private var manager = StickerLibraryManager.shared
     @State private var selectedCategory: StickerCategory = .mathAndGeometry
     @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var builtInPreviewCache: [BuiltInStickerKind: UIImage] = [:]
+    @State private var customImageCache: [String: UIImage] = [:]
+    @State private var loadedCustomIDs: Set<String> = []
 
     public init(onInsertStickerImage: @escaping (UIImage, String) -> Void) {
         self.onInsertStickerImage = onInsertStickerImage
@@ -39,16 +42,22 @@ public struct StickerLibrarySheet: View {
                     ScrollView {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 120, maximum: 150), spacing: 14)], spacing: 16) {
                             ForEach(builtInItems) { item in
-                                let rendered = manager.renderBuiltInSticker(item)
                                 Button {
-                                    onInsertStickerImage(rendered, item.title)
+                                    let image = builtInPreviewCache[item] ?? manager.renderBuiltInSticker(item)
+                                    onInsertStickerImage(image, item.title)
                                     dismiss()
                                 } label: {
                                     VStack(spacing: 8) {
-                                        Image(uiImage: rendered)
-                                            .resizable()
-                                            .scaledToFit()
-                                            .frame(height: 86)
+                                        if let rendered = builtInPreviewCache[item] {
+                                            Image(uiImage: rendered)
+                                                .resizable()
+                                                .scaledToFit()
+                                                .frame(height: 86)
+                                        } else {
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .fill(Color.secondary.opacity(0.10))
+                                                .frame(height: 86)
+                                        }
                                         Text(item.title)
                                             .font(.caption.weight(.medium))
                                             .foregroundStyle(.primary)
@@ -66,6 +75,11 @@ public struct StickerLibrarySheet: View {
                             }
                         }
                         .padding(16)
+                    }
+                    .task(id: selectedCategory) {
+                        for item in builtInItems where builtInPreviewCache[item] == nil {
+                            builtInPreviewCache[item] = manager.renderBuiltInSticker(item)
+                        }
                     }
                 }
             }
@@ -116,38 +130,68 @@ public struct StickerLibrarySheet: View {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 120, maximum: 150), spacing: 14)], spacing: 16) {
                         ForEach(manager.customStickers) { sticker in
-                            if let img = manager.loadCustomStickerImage(sticker) {
-                                Button {
+                            let cachedImg = customImageCache[sticker.id]
+                            let isMissing = loadedCustomIDs.contains(sticker.id) && cachedImg == nil
+                            Button {
+                                if let img = cachedImg ?? manager.loadCustomStickerImage(sticker) {
                                     onInsertStickerImage(img, sticker.name)
                                     dismiss()
-                                } label: {
-                                    VStack(spacing: 6) {
+                                }
+                            } label: {
+                                VStack(spacing: 6) {
+                                    if let img = cachedImg {
                                         Image(uiImage: img)
                                             .resizable()
                                             .scaledToFit()
                                             .frame(height: 84)
                                             .clipShape(RoundedRectangle(cornerRadius: 6))
-                                        Text(sticker.name)
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
+                                    } else {
+                                        VStack(spacing: 4) {
+                                            Image(systemName: isMissing ? "photo.badge.exclamationmark" : "photo")
+                                                .font(.title3)
+                                                .foregroundStyle(.secondary)
+                                            if isMissing {
+                                                Text("文件缺失")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        .frame(height: 84)
                                     }
-                                    .frame(maxWidth: .infinity)
-                                    .padding(10)
-                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                                    Text(sticker.name)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
                                 }
-                                .buttonStyle(.plain)
-                                .contextMenu {
-                                    Button(role: .destructive) {
-                                        manager.deleteCustomSticker(id: sticker.id)
-                                    } label: {
-                                        Label("删除图元", systemImage: "trash")
-                                    }
+                                .frame(maxWidth: .infinity)
+                                .padding(10)
+                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isMissing)
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    customImageCache.removeValue(forKey: sticker.id)
+                                    loadedCustomIDs.remove(sticker.id)
+                                    manager.deleteCustomSticker(id: sticker.id)
+                                } label: {
+                                    Label("删除图元", systemImage: "trash")
                                 }
                             }
                         }
                     }
                     .padding(16)
+                }
+                .task(id: manager.customStickers.map(\.id)) {
+                    let validIDs = Set(manager.customStickers.map(\.id))
+                    customImageCache = customImageCache.filter { validIDs.contains($0.key) }
+                    loadedCustomIDs = loadedCustomIDs.intersection(validIDs)
+                    for sticker in manager.customStickers where !loadedCustomIDs.contains(sticker.id) {
+                        if let loaded = manager.loadCustomStickerImage(sticker) {
+                            customImageCache[sticker.id] = loaded
+                        }
+                        loadedCustomIDs.insert(sticker.id)
+                    }
                 }
             }
         }

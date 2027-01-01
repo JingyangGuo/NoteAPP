@@ -55,6 +55,13 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
 
     public private(set) var overlayState: PageOverlayState = .empty
     public private(set) var selectedElementID: UUID?
+    private var hasAppliedInitialState: Bool = false
+    private var lastAppliedMode: CanvasInteractionMode = .handwriting
+    private var lastAppliedEditingID: UUID?
+
+    public var hasAudioElements: Bool {
+        !overlayState.audioElements.isEmpty
+    }
 
     // Child views keyed by element UUID
     private var tapeViews: [UUID: StudyTapeStripView] = [:]
@@ -163,6 +170,19 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
         pageID: UUID?,
         animatedTapes: Bool = true
     ) {
+        if hasAppliedInitialState,
+           self.overlayState == newState,
+           self.selectedElementID == selectedID,
+           self.notebookID == notebookID,
+           self.pageID == pageID,
+           lastAppliedMode == interactionMode,
+           lastAppliedEditingID == editingRichTextID {
+            return
+        }
+
+        hasAppliedInitialState = true
+        lastAppliedMode = interactionMode
+        lastAppliedEditingID = editingRichTextID
         self.notebookID = notebookID
         self.pageID = pageID
         self.overlayState = newState
@@ -175,9 +195,16 @@ public final class InteractiveOverlayView: UIView, UIGestureRecognizerDelegate {
     }
 
     public func updateAudioPlaybackUI(activeAudioID: UUID?, isPlaying: Bool, progress: Double) {
+        let sameID = (self.activeAudioID == activeAudioID)
+        let samePlaying = (self.isAudioPlaying == isPlaying)
+        let sameProgress = abs(self.activeAudioProgress - progress) < 0.002
+
         self.activeAudioID = activeAudioID
         self.isAudioPlaying = isPlaying
         self.activeAudioProgress = progress
+
+        guard !audioViews.isEmpty else { return }
+        if sameID && samePlaying && sameProgress { return }
 
         for (id, view) in audioViews {
             let playingThis = (id == activeAudioID) && isPlaying

@@ -54,6 +54,18 @@ public final class LaserPointerOverlayView: UIView {
     private var displayLink: CADisplayLink?
     private let trailLifetime: CFTimeInterval = 1.6
 
+    /// Weak proxy breaking `CADisplayLink`'s strong target retain cycle on `LaserPointerOverlayView`.
+    @MainActor
+    private final class WeakDisplayLinkProxy: NSObject {
+        weak var owner: LaserPointerOverlayView?
+        init(owner: LaserPointerOverlayView) {
+            self.owner = owner
+        }
+        @objc func tick() {
+            owner?.handleFrameTick()
+        }
+    }
+
     public override init(frame: CGRect) {
         super.init(frame: frame)
         isOpaque = false
@@ -65,11 +77,28 @@ public final class LaserPointerOverlayView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    public override var isHidden: Bool {
+        didSet {
+            if isHidden && !oldValue {
+                clearTrails()
+            }
+        }
+    }
+
     public override func didMoveToWindow() {
         super.didMoveToWindow()
         if window == nil {
-            stopDisplayLink()
+            clearTrails()
         }
+    }
+
+    public func clearTrails() {
+        stopDisplayLink()
+        isTouching = false
+        currentDotPoint = nil
+        activeTrail.removeAll()
+        completedTrails.removeAll()
+        setNeedsDisplay()
     }
 
     // MARK: - Touch Handling
@@ -87,8 +116,10 @@ public final class LaserPointerOverlayView: UIView {
         currentDotPoint = pt
         if laserStyle == .fadingTrail {
             activeTrail = [LaserSample(point: pt, timestamp: now)]
+            startDisplayLinkIfNeeded()
+        } else if !completedTrails.isEmpty {
+            startDisplayLinkIfNeeded()
         }
-        startDisplayLinkIfNeeded()
         setNeedsDisplay()
     }
 
@@ -106,13 +137,22 @@ public final class LaserPointerOverlayView: UIView {
             if let coalesced = event?.coalescedTouches(for: touch), !coalesced.isEmpty {
                 for sample in coalesced {
                     let loc = sample.preciseLocation(in: self)
-                    activeTrail.append(LaserSample(point: loc, timestamp: now))
+                    appendTrailSampleIfMoved(loc, timestamp: now)
                 }
             } else {
-                activeTrail.append(LaserSample(point: pt, timestamp: now))
+                appendTrailSampleIfMoved(pt, timestamp: now)
             }
         }
         setNeedsDisplay()
+    }
+
+    private func appendTrailSampleIfMoved(_ point: CGPoint, timestamp: CFTimeInterval) {
+        if let last = activeTrail.last {
+            if hypot(point.x - last.point.x, point.y - last.point.y) < 1.5 {
+                return
+            }
+        }
+        activeTrail.append(LaserSample(point: point, timestamp: timestamp))
     }
 
     public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -144,7 +184,8 @@ public final class LaserPointerOverlayView: UIView {
 
     private func startDisplayLinkIfNeeded() {
         guard displayLink == nil else { return }
-        let link = CADisplayLink(target: self, selector: #selector(handleFrameTick))
+        let proxy = WeakDisplayLinkProxy(owner: self)
+        let link = CADisplayLink(target: proxy, selector: #selector(WeakDisplayLinkProxy.tick))
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
@@ -154,9 +195,10 @@ public final class LaserPointerOverlayView: UIView {
         displayLink = nil
     }
 
-    @objc private func handleFrameTick() {
+    fileprivate func handleFrameTick() {
         let now = CACurrentMediaTime()
         let cutoff = now - trailLifetime
+        let hadTrails = !activeTrail.isEmpty || !completedTrails.isEmpty
 
         activeTrail.removeAll { $0.timestamp < cutoff }
         completedTrails = completedTrails.compactMap { trail in
@@ -164,10 +206,14 @@ public final class LaserPointerOverlayView: UIView {
             return remaining.count >= 2 ? remaining : nil
         }
 
-        if !isTouching && activeTrail.isEmpty && completedTrails.isEmpty {
+        let hasTrails = !activeTrail.isEmpty || !completedTrails.isEmpty
+        if !hasTrails {
+            // Stop displayLink once no fading trails remain (spotlight dot redraws on touch move only!)
             stopDisplayLink()
         }
-        setNeedsDisplay()
+        if hadTrails || hasTrails {
+            setNeedsDisplay()
+        }
     }
 
     // MARK: - Neon Glow Rendering

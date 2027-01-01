@@ -95,6 +95,8 @@ public final class AudioRecorderService: NSObject {
             let avRecorder = try AVAudioRecorder(url: fileURL, settings: settings)
             avRecorder.isMeteringEnabled = true
             guard avRecorder.record() else {
+                try? FileManager.default.removeItem(at: fileURL)
+                deactivateAudioSession()
                 lastErrorMessage = "无法启动麦克风录音。"
                 return false
             }

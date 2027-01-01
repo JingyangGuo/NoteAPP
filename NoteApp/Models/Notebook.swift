@@ -141,7 +141,7 @@ public final class Notebook {
     }
 
     public var pageCount: Int {
-        pages.filter { $0.deletedAt == nil }.count
+        pages.reduce(0) { $0 + ($1.deletedAt == nil ? 1 : 0) }
     }
 
     /// Re-normalizes all `pageIndex` values to contiguous `0..<count` indices.

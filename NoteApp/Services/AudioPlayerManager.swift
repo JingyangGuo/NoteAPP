@@ -24,12 +24,37 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
     private var player: AVAudioPlayer?
     private var progressTimer: Timer?
     private var wasPlayingBeforeInterruption: Bool = false
+    private var progressObservers: [UUID: @MainActor (UUID?, Bool, Double) -> Void] = [:]
     nonisolated(unsafe) private var interruptionObserver: NSObjectProtocol?
     nonisolated(unsafe) private var routeChangeObserver: NSObjectProtocol?
 
     public var progress: Double {
         guard duration > 0.01 else { return 0 }
         return max(0, min(1, currentTime / duration))
+    }
+
+    /// Registers a direct UIKit progress callback so canvas audio cards update at 15Hz
+    /// without invalidating the entire `NotebookWorkspaceView` SwiftUI hierarchy.
+    public func addProgressObserver(
+        id: UUID,
+        handler: @escaping @MainActor (UUID?, Bool, Double) -> Void
+    ) {
+        progressObservers[id] = handler
+        handler(activeAudioID, isPlaying, progress)
+    }
+
+    public func removeProgressObserver(id: UUID) {
+        progressObservers.removeValue(forKey: id)
+    }
+
+    private func notifyProgressObservers() {
+        guard !progressObservers.isEmpty else { return }
+        let audioID = activeAudioID
+        let playing = isPlaying
+        let prog = progress
+        for handler in progressObservers.values {
+            handler(audioID, playing, prog)
+        }
     }
 
     private override init() {
@@ -127,6 +152,7 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
             if audioPlayer.play() {
                 isPlaying = true
                 startProgressTimer()
+                notifyProgressObservers()
             } else {
                 lastErrorMessage = "无法启动音频播放。"
             }
@@ -140,6 +166,7 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
         player?.pause()
         isPlaying = false
         stopProgressTimer()
+        notifyProgressObservers()
     }
 
     public func resume() {
@@ -148,6 +175,7 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
         if player.play() {
             isPlaying = true
             startProgressTimer()
+            notifyProgressObservers()
         }
     }
 
@@ -162,6 +190,7 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
         isPlaying = false
         currentTime = 0
         duration = 0
+        notifyProgressObservers()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
@@ -171,20 +200,25 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
         let targetTime = clamped * duration
         player.currentTime = targetTime
         currentTime = targetTime
+        notifyProgressObservers()
     }
 
     public func seek(toTime seconds: TimeInterval) {
         guard let player, duration > 0 else { return }
-        let clamped = max(0, min(duration - 0.1, seconds))
+        let maxSeek = max(0, duration - 0.05)
+        let clamped = max(0, min(maxSeek, seconds))
         player.currentTime = clamped
         currentTime = clamped
+        notifyProgressObservers()
     }
 
     public func skip(by deltaSeconds: TimeInterval) {
         guard let player, duration > 0 else { return }
-        let target = max(0, min(duration - 0.1, player.currentTime + deltaSeconds))
+        let maxSeek = max(0, duration - 0.05)
+        let target = max(0, min(maxSeek, player.currentTime + deltaSeconds))
         player.currentTime = target
         currentTime = target
+        notifyProgressObservers()
     }
 
     public func cyclePlaybackRate() {
@@ -209,10 +243,14 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
     private func startProgressTimer() {
         stopProgressTimer()
         progressTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 guard let self, let player = self.player else { return }
                 self.currentTime = player.currentTime
                 self.isPlaying = player.isPlaying
+                self.notifyProgressObservers()
+                if !player.isPlaying {
+                    self.stopProgressTimer()
+                }
             }
         }
     }
@@ -228,6 +266,7 @@ public final class AudioPlayerManager: NSObject, AVAudioPlayerDelegate {
             self.isPlaying = false
             self.currentTime = 0
             self.player?.currentTime = 0
+            self.notifyProgressObservers()
         }
     }
 

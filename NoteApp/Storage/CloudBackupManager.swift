@@ -112,8 +112,11 @@ public final class CloudBackupManager {
     public private(set) var linkedFolderDisplayName: String = "未选择（将备份至本地「文件」App）"
     public private(set) var lastBackupDate: Date?
     public private(set) var isBusy: Bool = false
+    public private(set) var isRefreshingSnapshots: Bool = false
     public private(set) var statusMessage: String?
     public private(set) var availableSnapshots: [BackupSnapshotInfo] = []
+
+    private var snapshotRefreshTask: Task<Void, Never>?
 
     private init() {
         self.isAutoBackupEnabled = UserDefaults.standard.bool(forKey: autoBackupEnabledKey)
@@ -352,40 +355,50 @@ public final class CloudBackupManager {
     // MARK: - List & Restore Backups
 
     public func refreshSnapshotList() {
+        snapshotRefreshTask?.cancel()
         let root = resolveActiveBackupRootURL(requiresSecurityAccess: true) ?? fallbackLocalBackupRootURL()
-        let accessed = root.startAccessingSecurityScopedResource()
-        defer { if accessed { root.stopAccessingSecurityScopedResource() } }
+        isRefreshingSnapshots = true
+        snapshotRefreshTask = Task { [weak self] in
+            let snapshots = await Task.detached(priority: .userInitiated) { () -> [BackupSnapshotInfo] in
+                let accessed = root.startAccessingSecurityScopedResource()
+                defer { if accessed { root.stopAccessingSecurityScopedResource() } }
 
-        let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey]) else {
-            availableSnapshots = []
-            return
+                let fm = FileManager()
+                guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey]) else {
+                    return []
+                }
+
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+
+                var parsed: [BackupSnapshotInfo] = []
+                for dir in items where dir.lastPathComponent.hasPrefix("NoteApp-Backup-") {
+                    if Task.isCancelled { return [] }
+                    let manifestURL = dir.appendingPathComponent("manifest.json")
+                    guard let data = try? Data(contentsOf: manifestURL),
+                          let manifest = try? decoder.decode(LibraryBackupManifest.self, from: data) else {
+                        continue
+                    }
+                    parsed.append(
+                        BackupSnapshotInfo(
+                            id: dir.lastPathComponent,
+                            folderURL: dir,
+                            displayName: dir.lastPathComponent,
+                            createdAt: manifest.createdAt,
+                            notebookCount: manifest.notebooks.count,
+                            pageCount: manifest.pages.count,
+                            totalSizeBytes: Self.directorySizeBytes(at: dir)
+                        )
+                    )
+                }
+
+                return parsed.sorted { $0.createdAt > $1.createdAt }
+            }.value
+
+            guard !Task.isCancelled, let self else { return }
+            self.availableSnapshots = snapshots
+            self.isRefreshingSnapshots = false
         }
-
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-
-        var parsed: [BackupSnapshotInfo] = []
-        for dir in items where dir.lastPathComponent.hasPrefix("NoteApp-Backup-") {
-            let manifestURL = dir.appendingPathComponent("manifest.json")
-            guard let data = try? Data(contentsOf: manifestURL),
-                  let manifest = try? decoder.decode(LibraryBackupManifest.self, from: data) else {
-                continue
-            }
-            parsed.append(
-                BackupSnapshotInfo(
-                    id: dir.lastPathComponent,
-                    folderURL: dir,
-                    displayName: dir.lastPathComponent,
-                    createdAt: manifest.createdAt,
-                    notebookCount: manifest.notebooks.count,
-                    pageCount: manifest.pages.count,
-                    totalSizeBytes: Self.directorySizeBytes(at: dir)
-                )
-            )
-        }
-
-        availableSnapshots = parsed.sorted { $0.createdAt > $1.createdAt }
     }
 
     public func deleteSnapshot(_ snapshot: BackupSnapshotInfo) throws {
@@ -454,11 +467,38 @@ public final class CloudBackupManager {
             let backupDataDir = snapshotDir.appendingPathComponent("NoteAppData", isDirectory: true)
             let fm = FileManager()
             if fm.fileExists(atPath: backupDataDir.path) {
-                if fm.fileExists(atPath: localDataDir.path) {
-                    try fm.removeItem(at: localDataDir)
+                let parentDir = localDataDir.deletingLastPathComponent()
+                try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+
+                // Stage into a sibling directory FIRST so a failed copy (e.g. disk full / iCloud hiccup)
+                // NEVER wipes the user's existing local NoteAppData directory.
+                let stagingDir = parentDir.appendingPathComponent("NoteAppData.restore-staging-\(UUID().uuidString)", isDirectory: true)
+                let rollbackDir = parentDir.appendingPathComponent("NoteAppData.rollback-\(UUID().uuidString)", isDirectory: true)
+                defer {
+                    if fm.fileExists(atPath: stagingDir.path) {
+                        try? fm.removeItem(at: stagingDir)
+                    }
                 }
-                try fm.createDirectory(at: localDataDir.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fm.copyItem(at: backupDataDir, to: localDataDir)
+
+                try fm.copyItem(at: backupDataDir, to: stagingDir)
+
+                let hadExistingLocal = fm.fileExists(atPath: localDataDir.path)
+                if hadExistingLocal {
+                    try fm.moveItem(at: localDataDir, to: rollbackDir)
+                }
+
+                do {
+                    try fm.moveItem(at: stagingDir, to: localDataDir)
+                    if hadExistingLocal && fm.fileExists(atPath: rollbackDir.path) {
+                        try? fm.removeItem(at: rollbackDir)
+                    }
+                } catch {
+                    // Roll back atomically to preserve the user's previous library on swap failure
+                    if hadExistingLocal && fm.fileExists(atPath: rollbackDir.path) && !fm.fileExists(atPath: localDataDir.path) {
+                        try? fm.moveItem(at: rollbackDir, to: localDataDir)
+                    }
+                    throw error
+                }
             }
             return decoded
         }.value

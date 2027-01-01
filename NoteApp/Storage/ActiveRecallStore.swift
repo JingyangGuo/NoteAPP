@@ -152,7 +152,10 @@ public final class ActiveRecallStore {
     }
 
     public func replaceAllRecords(_ restored: [PageRecallRecord]) {
-        records = Dictionary(uniqueKeysWithValues: restored.map { ($0.pageID, $0) })
+        records = Dictionary(
+            restored.map { ($0.pageID, $0) },
+            uniquingKeysWith: { lhs, rhs in rhs.lastReviewedAt >= lhs.lastReviewedAt ? rhs : lhs }
+        )
         save()
     }
 
@@ -162,7 +165,10 @@ public final class ActiveRecallStore {
             records = [:]
             return
         }
-        records = Dictionary(uniqueKeysWithValues: list.map { ($0.pageID, $0) })
+        records = Dictionary(
+            list.map { ($0.pageID, $0) },
+            uniquingKeysWith: { lhs, rhs in rhs.lastReviewedAt >= lhs.lastReviewedAt ? rhs : lhs }
+        )
     }
 
     private func save() {

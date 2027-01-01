@@ -77,7 +77,8 @@ public final class StudyTapeStripView: UIView {
     }
 
     public override func draw(_ rect: CGRect) {
-        guard let context = UIGraphicsGetCurrentContext(), !tape.points.isEmpty else { return }
+        guard bounds.width > 1, bounds.height > 1,
+              let context = UIGraphicsGetCurrentContext(), !tape.points.isEmpty else { return }
 
         // Translate using logical boundingRect.origin (not transformed frame.origin) so animated reveal scales never jump.
         var opaqueCopy = tape
@@ -192,6 +193,7 @@ public final class StudyTapeDrawingOverlayView: UIView {
             ]
 
         case .freehand:
+            var didAppend = false
             if let coalesced = event?.coalescedTouches(for: touch), !coalesced.isEmpty {
                 for sample in coalesced {
                     let pt = sample.preciseLocation(in: self)
@@ -200,15 +202,18 @@ public final class StudyTapeDrawingOverlayView: UIView {
                         if stepDist < 3.0 { continue }
                     }
                     activePoints.append(TapeControlPoint(pt, rollAngle: Double(resolvedRollAngle(for: sample))))
+                    didAppend = true
                 }
             } else {
                 if let last = activePoints.last {
                     let stepDist = hypot(current.x - CGFloat(last.x), current.y - CGFloat(last.y))
                     if stepDist >= 3.0 {
                         activePoints.append(TapeControlPoint(current, rollAngle: Double(roll)))
+                        didAppend = true
                     }
                 }
             }
+            if !didAppend { return }
         }
 
         setNeedsDisplay()

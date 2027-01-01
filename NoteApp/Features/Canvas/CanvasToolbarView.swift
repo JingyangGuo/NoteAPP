@@ -98,8 +98,12 @@ public struct CanvasToolbarView: View {
             primaryToolbarRow
             if recorder.isRecording {
                 Divider()
-                liveRecordingStatusBar
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                LiveRecordingStatusBarView(
+                    recorder: recorder,
+                    onFlagRecordingMarker: onFlagRecordingMarker,
+                    onStopAudioRecording: onStopAudioRecording
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
             if viewModel.interactionMode == .handwriting && viewModel.isUsingLasso {
                 Divider()
@@ -679,82 +683,6 @@ public struct CanvasToolbarView: View {
         }
     }
 
-    // MARK: - Live In-App Synchronized Recording Bar (#9)
-
-    private var liveRecordingStatusBar: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(recorder.isPaused ? Color.orange : Color.red)
-                    .frame(width: 10, height: 10)
-                Text(recorder.isPaused ? "录音已暂停" : "同步录音中")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(recorder.isPaused ? Color.orange : Color.red)
-                Text(AudioPlayerManager.formatTime(recorder.elapsedSeconds))
-                    .font(.caption.monospacedDigit().weight(.semibold))
-            }
-
-            // Live audio input level meter bar
-            GeometryReader { barGeo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.secondary.opacity(0.2))
-                    Capsule()
-                        .fill((recorder.isPaused ? Color.orange : Color.red).gradient)
-                        .frame(width: max(6, barGeo.size.width * CGFloat(recorder.normalizedMeterLevel)))
-                }
-            }
-            .frame(width: 78, height: 8)
-
-            Text("已自动记录 \(recorder.recordedMarkers.count) 个页码节点")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-
-            Spacer()
-
-            if let onFlagRecordingMarker {
-                Button(action: onFlagRecordingMarker) {
-                    Label("打重点标记", systemImage: "flag.fill")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .tint(.orange)
-                .controlSize(.small)
-            }
-
-            Button {
-                recorder.togglePauseResume()
-            } label: {
-                Label(
-                    recorder.isPaused ? "继续" : "暂停",
-                    systemImage: recorder.isPaused ? "play.fill" : "pause.fill"
-                )
-                .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.bordered)
-            .tint(recorder.isPaused ? Color.accentColor : Color.orange)
-            .controlSize(.small)
-
-            Button("取消") {
-                recorder.cancelRecording()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            if let onStopAudioRecording {
-                Button(action: onStopAudioRecording) {
-                    Label("完成并嵌入", systemImage: "stop.circle.fill")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .controlSize(.small)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background((recorder.isPaused ? Color.orange : Color.red).opacity(0.08))
-    }
-
     // MARK: - Stage 6 Contextual Sub-Toolbars (#2 Laser, #4 Native Lasso, #15B OCR Pen)
 
     private var lassoClipboardSubBar: some View {
@@ -898,5 +826,87 @@ public struct CanvasToolbarView: View {
         case .richText: return .teal
         case .review: return .green
         }
+    }
+}
+
+/// Isolated leaf subview for live 10Hz recording metering & elapsed timer so `CanvasToolbarView`
+/// never re-renders its primary toolbar, mode strip, or favorite pen bar while recording.
+private struct LiveRecordingStatusBarView: View {
+    let recorder: AudioRecorderService
+    let onFlagRecordingMarker: (() -> Void)?
+    let onStopAudioRecording: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(recorder.isPaused ? Color.orange : Color.red)
+                    .frame(width: 10, height: 10)
+                Text(recorder.isPaused ? "录音已暂停" : "同步录音中")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(recorder.isPaused ? Color.orange : Color.red)
+                Text(AudioPlayerManager.formatTime(recorder.elapsedSeconds))
+                    .font(.caption.monospacedDigit().weight(.semibold))
+            }
+
+            // Live audio input level meter bar
+            GeometryReader { barGeo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.2))
+                    Capsule()
+                        .fill((recorder.isPaused ? Color.orange : Color.red).gradient)
+                        .frame(width: max(6, barGeo.size.width * CGFloat(recorder.normalizedMeterLevel)))
+                }
+            }
+            .frame(width: 78, height: 8)
+
+            Text("已自动记录 \(recorder.recordedMarkers.count) 个页码节点")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            Spacer()
+
+            if let onFlagRecordingMarker {
+                Button(action: onFlagRecordingMarker) {
+                    Label("打重点标记", systemImage: "flag.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                .controlSize(.small)
+            }
+
+            Button {
+                recorder.togglePauseResume()
+            } label: {
+                Label(
+                    recorder.isPaused ? "继续" : "暂停",
+                    systemImage: recorder.isPaused ? "play.fill" : "pause.fill"
+                )
+                .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(recorder.isPaused ? Color.accentColor : Color.orange)
+            .controlSize(.small)
+
+            Button("取消") {
+                recorder.cancelRecording()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            if let onStopAudioRecording {
+                Button(action: onStopAudioRecording) {
+                    Label("完成并嵌入", systemImage: "stop.circle.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background((recorder.isPaused ? Color.orange : Color.red).opacity(0.08))
     }
 }

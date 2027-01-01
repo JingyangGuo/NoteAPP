@@ -243,7 +243,13 @@ private struct CustomTemplateGridCard: View {
             Button("删除模板", role: .destructive, action: onDelete)
         }
         .task(id: template.id) {
-            previewImage = CustomTemplateManager.shared.renderPreviewThumbnail(for: template)
+            let targetTemplate = template
+            let rendered = await Task.detached(priority: .userInitiated) {
+                CustomTemplateManager.renderPreviewThumbnailOffMain(for: targetTemplate)
+            }.value
+            if !Task.isCancelled {
+                previewImage = rendered
+            }
         }
     }
 }

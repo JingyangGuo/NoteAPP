@@ -9,6 +9,7 @@ import UIKit
 /// - Scale slider (0.25x - 3.0x), corner radius, and drop shadow toggle.
 public struct ImageCropEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.adaptiveMetrics) private var metrics
 
     public let element: ImageElement
     public let sourceImage: UIImage
@@ -40,14 +41,19 @@ public struct ImageCropEditorSheet: View {
         self.onDelete = onDelete
 
         let r = element.cropRectNormalized
-        _cropX = State(initialValue: CGFloat(r.x))
-        _cropY = State(initialValue: CGFloat(r.y))
-        _cropW = State(initialValue: CGFloat(r.width))
-        _cropH = State(initialValue: CGFloat(r.height))
-        _opacity = State(initialValue: element.transform.opacity)
-        _rotationDegrees = State(initialValue: element.transform.rotationRadians * 180.0 / .pi)
-        _scale = State(initialValue: element.transform.scale)
-        _cornerRadius = State(initialValue: element.cornerRadius)
+        let clampedX = max(0, min(0.88, CGFloat(r.x.isFinite ? r.x : 0)))
+        let clampedY = max(0, min(0.88, CGFloat(r.y.isFinite ? r.y : 0)))
+        let clampedW = max(0.12, min(1.0 - clampedX, CGFloat(r.width.isFinite ? r.width : 1)))
+        let clampedH = max(0.12, min(1.0 - clampedY, CGFloat(r.height.isFinite ? r.height : 1)))
+        _cropX = State(initialValue: clampedX)
+        _cropY = State(initialValue: clampedY)
+        _cropW = State(initialValue: clampedW)
+        _cropH = State(initialValue: clampedH)
+        _opacity = State(initialValue: max(0.1, min(1.0, element.transform.opacity.isFinite ? element.transform.opacity : 1.0)))
+        let rawDeg = element.transform.rotationRadians.isFinite ? (element.transform.rotationRadians * 180.0 / .pi) : 0
+        _rotationDegrees = State(initialValue: Self.normalizeDegrees(rawDeg))
+        _scale = State(initialValue: max(0.25, min(3.0, element.transform.scale.isFinite ? element.transform.scale : 1.0)))
+        _cornerRadius = State(initialValue: max(0, min(40, element.cornerRadius.isFinite ? element.cornerRadius : 8)))
         _showsShadow = State(initialValue: element.showsShadow)
     }
 
@@ -57,112 +63,22 @@ public struct ImageCropEditorSheet: View {
 
     public var body: some View {
         NavigationStack {
-            HStack(spacing: 0) {
-                // Left Interactive Visual Crop Stage
-                VStack(spacing: 14) {
-                    Text("拖动边角或框体调节非破坏性裁剪区域")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    cropStageCanvas
-                        .padding(16)
-
-                    // Aspect Ratio Quick Presets
-                    HStack(spacing: 8) {
-                        presetCropButton("还原全图") {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                cropX = 0; cropY = 0; cropW = 1; cropH = 1
-                            }
-                        }
-                        presetCropButton("1 : 1") { applyAspectRatioCrop(1.0) }
-                        presetCropButton("4 : 3") { applyAspectRatioCrop(4.0 / 3.0) }
-                        presetCropButton("16 : 9") { applyAspectRatioCrop(16.0 / 9.0) }
+            Group {
+                if metrics.tier == .compact || metrics.tier == .narrow {
+                    VStack(spacing: 0) {
+                        cropPreviewPane
+                            .frame(minHeight: 240, maxHeight: 340)
+                        Divider()
+                        adjustmentFormPane
+                    }
+                } else {
+                    HStack(spacing: 0) {
+                        cropPreviewPane
+                        Divider()
+                        adjustmentFormPane
+                            .frame(width: 310)
                     }
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(uiColor: .secondarySystemGroupedBackground))
-
-                Divider()
-
-                // Right Adjustment Controls
-                Form {
-                    Section("透明度") {
-                        HStack {
-                            Image(systemName: "circle.lefthalf.filled")
-                                .foregroundStyle(.secondary)
-                            Slider(value: $opacity, in: 0.1...1.0, step: 0.02)
-                            Text("\(Int(round(opacity * 100)))%")
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .frame(width: 42, alignment: .trailing)
-                        }
-                    }
-
-                    Section("旋转角度") {
-                        HStack {
-                            Slider(value: $rotationDegrees, in: -180...180, step: 1)
-                            Text("\(Int(round(rotationDegrees)))°")
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .frame(width: 44, alignment: .trailing)
-                        }
-                        HStack(spacing: 10) {
-                            Button {
-                                rotationDegrees = normalizedDegrees(rotationDegrees - 90)
-                            } label: {
-                                Label("-90°", systemImage: "rotate.left")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.bordered)
-
-                            Button("归零") {
-                                rotationDegrees = 0
-                            }
-                            .buttonStyle(.bordered)
-
-                            Button {
-                                rotationDegrees = normalizedDegrees(rotationDegrees + 90)
-                            } label: {
-                                Label("+90°", systemImage: "rotate.right")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                        .controlSize(.small)
-                    }
-
-                    Section("缩放与外观") {
-                        HStack {
-                            Text("缩放")
-                                .font(.subheadline)
-                            Slider(value: $scale, in: 0.25...3.0, step: 0.05)
-                            Text(String(format: "%.2fx", scale))
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .frame(width: 46, alignment: .trailing)
-                        }
-
-                        HStack {
-                            Text("圆角")
-                                .font(.subheadline)
-                            Slider(value: $cornerRadius, in: 0...40, step: 1)
-                            Text("\(Int(cornerRadius))pt")
-                                .font(.caption.monospacedDigit())
-                                .frame(width: 38, alignment: .trailing)
-                        }
-
-                        Toggle("启用投影层次感", isOn: $showsShadow)
-                    }
-
-                    Section {
-                        Button(role: .destructive) {
-                            onDelete()
-                            dismiss()
-                        } label: {
-                            Label("从画布删除此图片", systemImage: "trash")
-                        }
-                    }
-                }
-                .formStyle(.grouped)
-                .frame(width: 320)
             }
             .navigationTitle("图片裁剪与调节")
             .navigationBarTitleDisplayMode(.inline)
@@ -181,6 +97,111 @@ public struct ImageCropEditorSheet: View {
         .adaptiveSheetFrame(idealWidth: 760, idealHeight: 540)
     }
 
+    private var cropPreviewPane: some View {
+        VStack(spacing: 14) {
+            Text("拖动边角或框体调节非破坏性裁剪区域")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            cropStageCanvas
+                .padding(16)
+
+            // Aspect Ratio Quick Presets
+            HStack(spacing: 8) {
+                presetCropButton("还原全图") {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        cropX = 0; cropY = 0; cropW = 1; cropH = 1
+                    }
+                }
+                presetCropButton("1 : 1") { applyAspectRatioCrop(1.0) }
+                presetCropButton("4 : 3") { applyAspectRatioCrop(4.0 / 3.0) }
+                presetCropButton("16 : 9") { applyAspectRatioCrop(16.0 / 9.0) }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+    }
+
+    private var adjustmentFormPane: some View {
+        Form {
+            Section("透明度") {
+                HStack {
+                    Image(systemName: "circle.lefthalf.filled")
+                        .foregroundStyle(.secondary)
+                    Slider(value: $opacity, in: 0.1...1.0, step: 0.02)
+                    Text("\(Int(round(opacity * 100)))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .frame(width: 42, alignment: .trailing)
+                }
+            }
+
+            Section("旋转角度") {
+                HStack {
+                    Slider(value: $rotationDegrees, in: -180...180, step: 1)
+                    Text("\(Int(round(rotationDegrees)))°")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .frame(width: 44, alignment: .trailing)
+                }
+                HStack(spacing: 10) {
+                    Button {
+                        rotationDegrees = Self.normalizeDegrees(rotationDegrees - 90)
+                    } label: {
+                        Label("-90°", systemImage: "rotate.left")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("归零") {
+                        rotationDegrees = 0
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        rotationDegrees = Self.normalizeDegrees(rotationDegrees + 90)
+                    } label: {
+                        Label("+90°", systemImage: "rotate.right")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .controlSize(.small)
+            }
+
+            Section("缩放与外观") {
+                HStack {
+                    Text("缩放")
+                        .font(.subheadline)
+                    Slider(value: $scale, in: 0.25...3.0, step: 0.05)
+                    Text(String(format: "%.2fx", scale))
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .frame(width: 46, alignment: .trailing)
+                }
+
+                HStack {
+                    Text("圆角")
+                        .font(.subheadline)
+                    Slider(value: $cornerRadius, in: 0...40, step: 1)
+                    Text("\(Int(cornerRadius))pt")
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 38, alignment: .trailing)
+                }
+
+                Toggle("启用投影层次感", isOn: $showsShadow)
+            }
+
+            Section {
+                Button(role: .destructive) {
+                    onDelete()
+                    dismiss()
+                } label: {
+                    Label("从画布删除此图片", systemImage: "trash")
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
     // MARK: - Interactive Crop Stage
 
     private var cropStageCanvas: some View {
@@ -192,11 +213,11 @@ public struct ImageCropEditorSheet: View {
                     .interpolation(.high)
                     .frame(width: fitted.width, height: fitted.height)
                     .opacity(opacity)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .shadow(color: Color.black.opacity(0.14), radius: 10, x: 0, y: 4)
                     .overlay {
                         cropMaskAndHandles(in: fitted)
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .shadow(color: Color.black.opacity(0.14), radius: 10, x: 0, y: 4)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -217,9 +238,10 @@ public struct ImageCropEditorSheet: View {
                 path.addRect(rect)
                 ctx.fill(path, with: .color(Color.black.opacity(0.48)), style: FillStyle(eoFill: true))
             }
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .allowsHitTesting(false)
 
-            // Draggable interior crop rectangle + Rule-of-Thirds grid
+            // Draggable interior crop rectangle + Rule-of-Thirds grid (uses named stage coordinateSpace to prevent offset feedback jitter)
             ZStack {
                 Rectangle()
                     .strokeBorder(Color.white, lineWidth: 2)
@@ -238,7 +260,7 @@ public struct ImageCropEditorSheet: View {
             .offset(x: rect.minX, y: rect.minY)
             .contentShape(Rectangle())
             .gesture(
-                DragGesture()
+                DragGesture(coordinateSpace: .named("cropStage"))
                     .onChanged { value in
                         if dragStartRect == nil {
                             dragStartRect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH)
@@ -252,13 +274,14 @@ public struct ImageCropEditorSheet: View {
                     .onEnded { _ in dragStartRect = nil }
             )
 
-            // 4 Interactive Corner Handles
+            // 4 Interactive Corner Handles (rendered unclipped outside image corners for effortless touch targeting)
             cropCornerHandle(position: CGPoint(x: rect.minX, y: rect.minY), in: size, corner: .topLeft)
             cropCornerHandle(position: CGPoint(x: rect.maxX, y: rect.minY), in: size, corner: .topRight)
             cropCornerHandle(position: CGPoint(x: rect.minX, y: rect.maxY), in: size, corner: .bottomLeft)
             cropCornerHandle(position: CGPoint(x: rect.maxX, y: rect.maxY), in: size, corner: .bottomRight)
         }
         .frame(width: size.width, height: size.height)
+        .coordinateSpace(name: "cropStage")
     }
 
     private enum CropCorner {
@@ -273,7 +296,7 @@ public struct ImageCropEditorSheet: View {
             .shadow(color: Color.black.opacity(0.28), radius: 3, y: 1)
             .position(position)
             .gesture(
-                DragGesture()
+                DragGesture(coordinateSpace: .named("cropStage"))
                     .onChanged { value in
                         if dragStartRect == nil {
                             dragStartRect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH)
@@ -353,7 +376,7 @@ public struct ImageCropEditorSheet: View {
         }
     }
 
-    private func normalizedDegrees(_ raw: Double) -> Double {
+    private static func normalizeDegrees(_ raw: Double) -> Double {
         var angle = raw.truncatingRemainder(dividingBy: 360)
         if angle > 180 { angle -= 360 }
         if angle < -180 { angle += 360 }
@@ -376,12 +399,16 @@ public struct ImageCropEditorSheet: View {
         if croppedPixelW > 1 && croppedPixelH > 1 {
             let currentArea = updated.transform.size.width * updated.transform.size.height
             let newAspect = Double(croppedPixelW / croppedPixelH)
-            let newHeight = sqrt(max(3600, currentArea) / newAspect)
-            let newWidth = newHeight * newAspect
-            updated.transform.size = CodableSize(
-                width: max(60, min(680, round(newWidth))),
-                height: max(60, min(880, round(newHeight)))
-            )
+            if newAspect.isFinite && newAspect > 0.05 && newAspect < 20.0 {
+                let newHeight = sqrt(max(3600, currentArea) / newAspect)
+                let newWidth = newHeight * newAspect
+                if newWidth.isFinite && newHeight.isFinite {
+                    updated.transform.size = CodableSize(
+                        width: max(60, min(680, round(newWidth))),
+                        height: max(60, min(880, round(newHeight)))
+                    )
+                }
+            }
         }
 
         updated.transform.opacity = opacity

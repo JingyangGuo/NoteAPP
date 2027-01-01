@@ -95,12 +95,16 @@ public struct FavoritePenBarView: View {
             .padding(.vertical, 6)
         }
         .sheet(item: $editingPreset) { preset in
-            FavoritePenEditorSheet(existingPreset: preset) { updated in
-                store.updatePreset(updated)
-                viewModel.applyFavoritePenPreset(updated)
-            } onDelete: {
-                store.removePreset(id: preset.id)
-            }
+            FavoritePenEditorSheet(
+                existingPreset: preset,
+                onSave: { updated in
+                    store.updatePreset(updated)
+                    viewModel.applyFavoritePenPreset(updated)
+                },
+                onDelete: store.presets.count > 1 ? {
+                    store.removePreset(id: preset.id)
+                } : nil
+            )
         }
         .sheet(isPresented: $isCreatingNew) {
             FavoritePenEditorSheet(

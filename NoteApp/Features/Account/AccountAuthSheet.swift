@@ -266,6 +266,9 @@ public struct AccountAuthSheet: View {
                 .onAppear {
                     editingNickname = user.nickname
                 }
+                .onChange(of: user.id) { _, _ in
+                    editingNickname = user.nickname
+                }
 
                 // Allows testing VIP ad-free switching directly in local mock mode
                 Picker("会员身份（联调切换）", selection: Binding(

@@ -73,5 +73,6 @@ public struct HybridCanvasRepresentable: UIViewRepresentable {
 
     public static func dismantleUIView(_ uiView: HybridCanvasContainerView, coordinator: ()) {
         uiView.viewModel?.flushPendingSavesImmediately()
+        uiView.prepareForTeardown()
     }
 }

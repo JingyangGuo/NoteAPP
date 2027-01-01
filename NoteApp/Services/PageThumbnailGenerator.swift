@@ -72,7 +72,63 @@ public enum PageThumbnailGenerator {
             storage: storage
         )
 
+        // Populate RAM cache synchronously BEFORE dispatching disk write so immediate reads
+        // never race against an older `thumb.png` on disk.
+        let bucket = Int(round(maxDimension))
+        storage.cacheThumbnailInMemory(
+            image,
+            for: snapshot.pageID,
+            in: snapshot.notebookID,
+            fileName: snapshot.thumbnailFileName,
+            resolutionBucket: bucket
+        )
+        if maxDimension <= 480 {
+            storage.cacheThumbnailInMemory(
+                image,
+                for: snapshot.pageID,
+                in: snapshot.notebookID,
+                fileName: snapshot.thumbnailFileName
+            )
+            Task.detached(priority: .utility) {
+                try? storage.saveThumbnail(
+                    image,
+                    for: snapshot.pageID,
+                    in: snapshot.notebookID,
+                    fileName: snapshot.thumbnailFileName
+                )
+            }
+        }
+
+        return image
+    }
+
+    /// Schedules off-main-thread thumbnail generation & disk caching without hitching the UI
+    /// (ideal for newly created, duplicated, or batch-transferred pages).
+    @MainActor
+    public static func generateAndSaveThumbnailInBackground(
+        for page: NotePage,
+        maxDimension: CGFloat = 360,
+        storage: NoteStorageManager = .shared
+    ) {
+        guard let snapshot = PageThumbnailSnapshot(page: page) else { return }
         Task.detached(priority: .utility) {
+            let drawing = storage.loadDrawing(
+                for: snapshot.pageID,
+                in: snapshot.notebookID,
+                fileName: snapshot.drawingFileName
+            )
+            let overlay = storage.loadOverlayState(
+                for: snapshot.pageID,
+                in: snapshot.notebookID,
+                fileName: snapshot.elementsFileName
+            )
+            let image = compositeThumbnail(
+                snapshot: snapshot,
+                drawing: drawing,
+                overlayState: overlay,
+                maxDimension: maxDimension,
+                storage: storage
+            )
             try? storage.saveThumbnail(
                 image,
                 for: snapshot.pageID,
@@ -80,26 +136,131 @@ public enum PageThumbnailGenerator {
                 fileName: snapshot.thumbnailFileName
             )
         }
-
-        return image
     }
 
-    /// Loads a cached thumbnail from memory/disk, generating one immediately if missing.
+    /// Loads a cached thumbnail from memory/disk, generating one immediately if missing
+    /// or if the caller requests a higher resolution (e.g., 1100/1200pt for continuous/spread views)
+    /// than the compact 360pt disk thumbnail.
     @MainActor
     public static func loadOrGenerateThumbnail(
         for page: NotePage,
         maxDimension: CGFloat = 360,
         storage: NoteStorageManager = .shared
     ) -> UIImage? {
-        guard let notebookID = page.notebook?.id else { return nil }
-        if let cached = storage.loadThumbnail(
-            for: page.id,
-            in: notebookID,
-            fileName: page.thumbnailFileName
+        guard let snapshot = PageThumbnailSnapshot(page: page) else { return nil }
+        let bucket = Int(round(maxDimension))
+
+        if let bucketCached = storage.cachedThumbnailInMemory(
+            for: snapshot.pageID,
+            in: snapshot.notebookID,
+            fileName: snapshot.thumbnailFileName,
+            resolutionBucket: bucket
         ) {
-            return cached
+            return bucketCached
         }
+
+        let neededMinSide = min(maxDimension, max(snapshot.pageSize.width, snapshot.pageSize.height)) * 0.82
+        if maxDimension <= 480,
+           let diskOrMem = storage.loadThumbnail(
+               for: snapshot.pageID,
+               in: snapshot.notebookID,
+               fileName: snapshot.thumbnailFileName
+           ),
+           max(diskOrMem.size.width, diskOrMem.size.height) >= neededMinSide {
+            return diskOrMem
+        }
+
         return generateAndSaveThumbnail(for: page, maxDimension: maxDimension, storage: storage)
+    }
+
+    /// Async off-main-thread thumbnail loader for smooth 120Hz scrolling in sidebars and bookmark lists.
+    /// Fast-paths instant in-memory cache hits on `@MainActor`, and performs disk decoding / compositing
+    /// inside a cooperatively cancellable detached task on cache misses.
+    @MainActor
+    public static func loadOrGenerateThumbnailAsync(
+        for page: NotePage,
+        maxDimension: CGFloat = 360,
+        storage: NoteStorageManager = .shared
+    ) async -> UIImage? {
+        guard let snapshot = PageThumbnailSnapshot(page: page) else { return nil }
+        let bucket = Int(round(maxDimension))
+
+        if let bucketCached = storage.cachedThumbnailInMemory(
+            for: snapshot.pageID,
+            in: snapshot.notebookID,
+            fileName: snapshot.thumbnailFileName,
+            resolutionBucket: bucket
+        ) {
+            return bucketCached
+        }
+
+        let neededMinSide = min(maxDimension, max(snapshot.pageSize.width, snapshot.pageSize.height)) * 0.82
+        if maxDimension <= 480,
+           let memCached = storage.cachedThumbnailInMemory(
+               for: snapshot.pageID,
+               in: snapshot.notebookID,
+               fileName: snapshot.thumbnailFileName
+           ),
+           max(memCached.size.width, memCached.size.height) >= neededMinSide {
+            return memCached
+        }
+
+        return await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            if Task.isCancelled { return nil }
+            if maxDimension <= 480,
+               let diskCached = storage.loadThumbnail(
+                   for: snapshot.pageID,
+                   in: snapshot.notebookID,
+                   fileName: snapshot.thumbnailFileName
+               ),
+               max(diskCached.size.width, diskCached.size.height) >= neededMinSide {
+                storage.cacheThumbnailInMemory(
+                    diskCached,
+                    for: snapshot.pageID,
+                    in: snapshot.notebookID,
+                    fileName: snapshot.thumbnailFileName,
+                    resolutionBucket: bucket
+                )
+                return diskCached
+            }
+            if Task.isCancelled { return nil }
+
+            let drawing = storage.loadDrawing(
+                for: snapshot.pageID,
+                in: snapshot.notebookID,
+                fileName: snapshot.drawingFileName
+            )
+            let overlay = storage.loadOverlayState(
+                for: snapshot.pageID,
+                in: snapshot.notebookID,
+                fileName: snapshot.elementsFileName
+            )
+            if Task.isCancelled { return nil }
+
+            let rendered = compositeThumbnail(
+                snapshot: snapshot,
+                drawing: drawing,
+                overlayState: overlay,
+                maxDimension: maxDimension,
+                storage: storage
+            )
+            storage.cacheThumbnailInMemory(
+                rendered,
+                for: snapshot.pageID,
+                in: snapshot.notebookID,
+                fileName: snapshot.thumbnailFileName,
+                resolutionBucket: bucket
+            )
+            if maxDimension <= 480 {
+                try? storage.saveThumbnail(
+                    rendered,
+                    for: snapshot.pageID,
+                    in: snapshot.notebookID,
+                    fileName: snapshot.thumbnailFileName
+                )
+            }
+            return rendered
+        }.value
     }
 
     /// Composites all page layers into a crisp thumbnail `UIImage`.
@@ -120,7 +281,7 @@ public enum PageThumbnailGenerator {
 
         let pdfDoc: PDFDocument? = {
             guard let pdfName = snapshot.pdfBackgroundFileName else { return nil }
-            return storage.loadPDFDocument(fileName: pdfName, in: snapshot.notebookID)
+            return storage.loadUncachedPDFDocument(fileName: pdfName, in: snapshot.notebookID)
         }()
 
         let format = UIGraphicsImageRendererFormat()
@@ -145,7 +306,11 @@ public enum PageThumbnailGenerator {
 
             // 2. PencilKit ink layer (matched to light/dark paper polarity so dark ink stays visible in Dark Mode)
             if !drawing.strokes.isEmpty {
-                let inkStyle: UIUserInterfaceStyle = (snapshot.paperColor.isDark && pdfDoc == nil) ? .dark : .light
+                let inkStyle: UIUserInterfaceStyle = (
+                    snapshot.paperColor.isDark
+                        && pdfDoc == nil
+                        && snapshot.customTemplateID == nil
+                ) ? .dark : .light
                 let traits = UITraitCollection(userInterfaceStyle: inkStyle)
                 var inkImage: UIImage?
                 traits.performAsCurrent {
@@ -161,7 +326,10 @@ public enum PageThumbnailGenerator {
             guard !overlayState.isEmpty else { return }
 
             ctx.saveGState()
-            ctx.scaleBy(x: targetSize.width / pageSize.width, y: targetSize.height / pageSize.height)
+            ctx.scaleBy(
+                x: targetSize.width / max(1, pageSize.width),
+                y: targetSize.height / max(1, pageSize.height)
+            )
 
             for entry in overlayState.orderedEntries {
                 switch entry.kind {
@@ -268,7 +436,7 @@ public enum PageThumbnailGenerator {
         context.setAlpha(CGFloat(item.transform.opacity))
 
         let pill = UIBezierPath(roundedRect: localRect, cornerRadius: 14)
-        context.setFillColor(UIColor.secondarySystemBackground.cgColor)
+        context.setFillColor(UIColor(hex: "#F1F5F9").cgColor)
         context.addPath(pill.cgPath)
         context.fillPath()
 
@@ -299,7 +467,7 @@ public enum PageThumbnailGenerator {
         )
         let attrs: [NSAttributedString.Key: Any] = [
             .font: UIFont.systemFont(ofSize: 13, weight: .semibold),
-            .foregroundColor: UIColor.label
+            .foregroundColor: UIColor(hex: "#1E293B")
         ]
         (item.title as NSString).draw(in: titleRect, withAttributes: attrs)
         UIGraphicsPopContext()
@@ -309,33 +477,58 @@ public enum PageThumbnailGenerator {
 
     /// Reusable CoreGraphics Study Tape stroke & pattern painter (shared by thumbnails and live overlay).
     public static func drawStudyTape(_ tape: StudyTapeItem, in context: CGContext) {
-        guard !tape.points.isEmpty else { return }
+        let validPoints = tape.points.filter { $0.x.isFinite && $0.y.isFinite }
+        guard !validPoints.isEmpty else { return }
+
+        var safeTape = tape
+        safeTape.points = validPoints
 
         context.saveGState()
         defer { context.restoreGState() }
 
-        let path = buildTapeCGPath(for: tape)
-        let baseColor = UIColor(hex: tape.colorHex)
-        let tapeWidth = CGFloat(tape.width)
+        let path = buildTapeCGPath(for: safeTape)
+        let baseColor = UIColor(hex: safeTape.colorHex)
+        let tapeWidth = max(1, min(200, CGFloat(safeTape.width.isFinite ? safeTape.width : 30)))
 
-        context.setAlpha(CGFloat(tape.displayOpacity))
+        context.setAlpha(CGFloat(safeTape.displayOpacity))
 
         // Create stroked outline so patterns can be clipped inside the tape body cleanly.
         let strokedPath = path.copy(
             strokingWithWidth: tapeWidth,
-            lineCap: tape.mode == .straightLine ? .butt : .round,
+            lineCap: safeTape.mode == .straightLine ? .butt : .round,
             lineJoin: .round,
             miterLimit: 4
         )
 
+        let rawBounds = strokedPath.boundingBoxOfPath
+        guard !rawBounds.isNull,
+              !rawBounds.isInfinite,
+              rawBounds.origin.x.isFinite,
+              rawBounds.origin.y.isFinite,
+              rawBounds.width.isFinite,
+              rawBounds.height.isFinite,
+              rawBounds.width > 0,
+              rawBounds.height > 0,
+              rawBounds.width < 20_000,
+              rawBounds.height < 20_000 else {
+            return
+        }
+
         context.addPath(strokedPath)
         context.clip()
 
-        let bounds = strokedPath.boundingBoxOfPath.insetBy(dx: -4, dy: -4)
+        let bounds = rawBounds.insetBy(dx: -4, dy: -4)
         context.setFillColor(baseColor.cgColor)
         context.fill(bounds)
 
-        drawTapePattern(tape.pattern, baseColor: baseColor, in: bounds, rollAngle: tape.points.first?.rollAngle ?? 0, context: context)
+        let safeRoll = safeTape.points.first?.rollAngle ?? 0
+        drawTapePattern(
+            safeTape.pattern,
+            baseColor: baseColor,
+            in: bounds,
+            rollAngle: safeRoll.isFinite ? safeRoll : 0,
+            context: context
+        )
 
         // Crisp subtle edge highlight so stacked tapes stay visually distinct
         context.setStrokeColor(UIColor.black.withAlphaComponent(0.12).cgColor)
@@ -489,7 +682,8 @@ public enum PageThumbnailGenerator {
         context.fillPath()
     }
 
-    /// Crops a `UIImage` using a normalized `[0,1]x[0,1]` rectangle cleanly.
+    /// Crops a `UIImage` using a normalized `[0,1]x[0,1]` rectangle cleanly,
+    /// normalizing non-`.up` EXIF orientations first so cropped pixels match display orientation.
     public static func applyNormalizedCrop(_ normalizedRect: CGRect, to image: UIImage) -> UIImage {
         let clampedX = max(0, min(0.95, normalizedRect.origin.x))
         let clampedY = max(0, min(0.95, normalizedRect.origin.y))
@@ -500,7 +694,18 @@ public enum PageThumbnailGenerator {
             return image
         }
 
-        guard let cgImage = image.cgImage else { return image }
+        let uprightImage: UIImage
+        if image.imageOrientation != .up, image.size.width > 0, image.size.height > 0 {
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = image.scale
+            uprightImage = UIGraphicsImageRenderer(size: image.size, format: fmt).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: image.size))
+            }
+        } else {
+            uprightImage = image
+        }
+
+        guard let cgImage = uprightImage.cgImage else { return uprightImage }
         let pixelRect = CGRect(
             x: clampedX * CGFloat(cgImage.width),
             y: clampedY * CGFloat(cgImage.height),
@@ -508,7 +713,10 @@ public enum PageThumbnailGenerator {
             height: clampedH * CGFloat(cgImage.height)
         ).integral
 
-        guard let cropped = cgImage.cropping(to: pixelRect) else { return image }
-        return UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
+        guard pixelRect.width >= 1, pixelRect.height >= 1,
+              let cropped = cgImage.cropping(to: pixelRect) else {
+            return uprightImage
+        }
+        return UIImage(cgImage: cropped, scale: uprightImage.scale, orientation: .up)
     }
 }

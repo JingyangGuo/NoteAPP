@@ -76,19 +76,21 @@ public final class NoteStorageManager: @unchecked Sendable {
     private let thumbnailCache = NSCache<NSString, UIImage>()
     private let mediaImageCache = NSCache<NSString, UIImage>()
     private let coverImageCache = NSCache<NSString, UIImage>()
+    private let pdfDocumentCache = NSCache<NSString, PDFDocument>()
+    private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
 
-    private let jsonEncoder: JSONEncoder = {
+    private static func makeJSONEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
         return encoder
-    }()
+    }
 
-    private let jsonDecoder: JSONDecoder = {
+    private static func makeJSONDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder
-    }()
+    }
 
     public init(rootDirectory: URL? = nil) {
         if let rootDirectory {
@@ -108,7 +110,23 @@ public final class NoteStorageManager: @unchecked Sendable {
         coverImageCache.countLimit = 60
         coverImageCache.totalCostLimit = 80 * 1024 * 1024 // ~80 MB
 
+        pdfDocumentCache.countLimit = 12
+
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.clearAllMemoryCaches()
+        }
+
         try? ensureDirectoryExists(self.rootDirectory)
+    }
+
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     // MARK: - Directory Builders
@@ -225,7 +243,7 @@ public final class NoteStorageManager: @unchecked Sendable {
         in notebookID: UUID,
         fileName: String = "elements.json"
     ) throws {
-        let encoded = try jsonEncoder.encode(state)
+        let encoded = try Self.makeJSONEncoder().encode(state)
         try ioQueue.sync {
             let dir = pageDirectory(pageID: pageID, in: notebookID)
             try ensureDirectoryExists(dir)
@@ -247,7 +265,7 @@ public final class NoteStorageManager: @unchecked Sendable {
             let fileURL = overlayStateURL(for: pageID, in: notebookID, fileName: fileName)
             guard FileManager().fileExists(atPath: fileURL.path),
                   let data = try? Data(contentsOf: fileURL),
-                  let state = try? jsonDecoder.decode(PageOverlayState.self, from: data) else {
+                  let state = try? Self.makeJSONDecoder().decode(PageOverlayState.self, from: data) else {
                 return .empty
             }
             return state
@@ -322,13 +340,65 @@ public final class NoteStorageManager: @unchecked Sendable {
         return loaded
     }
 
+    /// Synchronously stores an already-rendered thumbnail in RAM cache before background disk serialization
+    /// so immediate subsequent reads never race against a stale `thumb.png` on disk.
+    public func cacheThumbnailInMemory(
+        _ image: UIImage,
+        for pageID: UUID,
+        in notebookID: UUID,
+        fileName: String = "thumb.png",
+        resolutionBucket: Int? = nil
+    ) {
+        let fileURL = thumbnailURL(for: pageID, in: notebookID, fileName: fileName)
+        let baseKey = fileURL.path
+        let key = (resolutionBucket.map { "\(baseKey)@\($0)" } ?? baseKey) as NSString
+        thumbnailCache.setObject(image, forKey: key, cost: estimatedImageCost(image))
+    }
+
+    /// Fast zero-disk-I/O memory cache lookup for UI views before falling back to async thumbnail loading.
+    public func cachedThumbnailInMemory(
+        for pageID: UUID,
+        in notebookID: UUID,
+        fileName: String = "thumb.png",
+        resolutionBucket: Int? = nil
+    ) -> UIImage? {
+        let fileURL = thumbnailURL(for: pageID, in: notebookID, fileName: fileName)
+        let baseKey = fileURL.path
+        let key = (resolutionBucket.map { "\(baseKey)@\($0)" } ?? baseKey) as NSString
+        return thumbnailCache.object(forKey: key)
+    }
+
     public func invalidateThumbnailCache(
+        for pageID: UUID,
+        in notebookID: UUID,
+        fileName: String = "thumb.png",
+        removeDiskFile: Bool = true
+    ) {
+        let fileURL = thumbnailURL(for: pageID, in: notebookID, fileName: fileName)
+        let baseKey = fileURL.path
+        thumbnailCache.removeObject(forKey: baseKey as NSString)
+        // Also clear high-res resolution-bucketed RAM entries used by Vertical/Spread views
+        for bucket in [220, 360, 1100, 1200] {
+            thumbnailCache.removeObject(forKey: "\(baseKey)@\(bucket)" as NSString)
+        }
+        if removeDiskFile {
+            ioQueue.sync {
+                let fm = FileManager()
+                if fm.fileExists(atPath: fileURL.path) {
+                    try? fm.removeItem(at: fileURL)
+                }
+            }
+        }
+    }
+
+    /// Removes BOTH the in-memory cached thumbnail and the persisted `thumb.png` file on disk
+    /// so the next thumbnail request regenerates fresh pixels (e.g., after batch paper template change).
+    public func deleteThumbnail(
         for pageID: UUID,
         in notebookID: UUID,
         fileName: String = "thumb.png"
     ) {
-        let fileURL = thumbnailURL(for: pageID, in: notebookID, fileName: fileName)
-        thumbnailCache.removeObject(forKey: cacheKey(for: fileURL))
+        invalidateThumbnailCache(for: pageID, in: notebookID, fileName: fileName, removeDiskFile: true)
     }
 
     // MARK: - Image Media Persistence
@@ -402,7 +472,8 @@ public final class NoteStorageManager: @unchecked Sendable {
         }
 
         if let decoded = UIImage(data: data) {
-            mediaImageCache.setObject(decoded, forKey: cacheKey(for: fileURL), cost: estimatedImageCost(decoded))
+            let cacheReady = normalizedImageForStorage(decoded, maxDimension: 2800)
+            mediaImageCache.setObject(cacheReady, forKey: cacheKey(for: fileURL), cost: estimatedImageCost(cacheReady))
         }
         return fileName
     }
@@ -430,13 +501,14 @@ public final class NoteStorageManager: @unchecked Sendable {
 
     private func normalizedImageForStorage(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
         let maxSide = max(image.size.width, image.size.height)
+        guard maxSide > 0 else { return image }
         guard maxSide > maxDimension || image.imageOrientation != .up else {
             return image
         }
         let scaleFactor = min(1.0, maxDimension / max(1, maxSide))
         let targetSize = CGSize(
-            width: floor(image.size.width * scaleFactor),
-            height: floor(image.size.height * scaleFactor)
+            width: max(1, floor(image.size.width * scaleFactor)),
+            height: max(1, floor(image.size.height * scaleFactor))
         )
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
@@ -477,6 +549,12 @@ public final class NoteStorageManager: @unchecked Sendable {
 
         coverImageCache.setObject(normalized, forKey: cacheKey(for: fileURL), cost: estimatedImageCost(normalized))
         return fileName
+    }
+
+    /// Instant memory-cache lookup for custom cover images (zero disk I/O during SwiftUI view init).
+    public func cachedCustomCoverImageInMemory(fileName: String, in notebookID: UUID) -> UIImage? {
+        let fileURL = notebookCoverURL(fileName: fileName, in: notebookID)
+        return coverImageCache.object(forKey: cacheKey(for: fileURL))
     }
 
     public func loadCustomCoverImage(fileName: String, in notebookID: UUID) -> UIImage? {
@@ -649,7 +727,24 @@ public final class NoteStorageManager: @unchecked Sendable {
         )
     }
 
+    /// Loads a `PDFDocument` backed by a bounded `NSCache` for fast repeated UI/main-thread rendering.
     public func loadPDFDocument(fileName: String, in notebookID: UUID) -> PDFDocument? {
+        let url = pdfURL(fileName: fileName, in: notebookID)
+        let key = cacheKey(for: url)
+        if let cached = pdfDocumentCache.object(forKey: key) {
+            return cached
+        }
+        guard FileManager().fileExists(atPath: url.path),
+              let doc = PDFDocument(url: url) else {
+            return nil
+        }
+        pdfDocumentCache.setObject(doc, forKey: key)
+        return doc
+    }
+
+    /// Loads a fresh uncached `PDFDocument` instance for off-main-thread rendering/export/search tasks
+    /// so PDFKit never shares a single `PDFDocument` instance concurrently across threads.
+    public func loadUncachedPDFDocument(fileName: String, in notebookID: UUID) -> PDFDocument? {
         let url = pdfURL(fileName: fileName, in: notebookID)
         guard FileManager().fileExists(atPath: url.path) else { return nil }
         return PDFDocument(url: url)
@@ -723,12 +818,59 @@ public final class NoteStorageManager: @unchecked Sendable {
         }
     }
 
-    /// Evicts all in-memory decoded images (thumbnails, media images, custom covers).
-    /// Must be called after restoring a full-library backup snapshot from disk.
+    /// Thread-safe notebook asset duplication executed inside `ioQueue` so it never races with background writes.
+    public func duplicateNotebookStorage(
+        from sourceNotebookID: UUID,
+        to targetNotebookID: UUID,
+        pageIDMapping: [(sourcePageID: UUID, targetPageID: UUID)],
+        customCoverFileName: String?
+    ) {
+        ioQueue.sync {
+            let fm = FileManager()
+
+            if let coverFile = customCoverFileName, !coverFile.isEmpty {
+                let srcCover = notebookCoverURL(fileName: coverFile, in: sourceNotebookID)
+                let dstCover = notebookCoverURL(fileName: coverFile, in: targetNotebookID)
+                if fm.fileExists(atPath: srcCover.path) {
+                    try? ensureDirectoryExists(dstCover.deletingLastPathComponent())
+                    if fm.fileExists(atPath: dstCover.path) {
+                        try? fm.removeItem(at: dstCover)
+                    }
+                    try? fm.copyItem(at: srcCover, to: dstCover)
+                }
+            }
+
+            let sourcePDFDir = notebookPDFDirectory(notebookID: sourceNotebookID)
+            let targetPDFDir = notebookPDFDirectory(notebookID: targetNotebookID)
+            if fm.fileExists(atPath: sourcePDFDir.path) {
+                try? ensureDirectoryExists(targetPDFDir.deletingLastPathComponent())
+                if fm.fileExists(atPath: targetPDFDir.path) {
+                    try? fm.removeItem(at: targetPDFDir)
+                }
+                try? fm.copyItem(at: sourcePDFDir, to: targetPDFDir)
+            }
+
+            for pair in pageIDMapping {
+                let srcPageDir = pageDirectory(pageID: pair.sourcePageID, in: sourceNotebookID)
+                let dstPageDir = pageDirectory(pageID: pair.targetPageID, in: targetNotebookID)
+                if fm.fileExists(atPath: srcPageDir.path) {
+                    try? ensureDirectoryExists(dstPageDir.deletingLastPathComponent())
+                    if fm.fileExists(atPath: dstPageDir.path) {
+                        try? fm.removeItem(at: dstPageDir)
+                    }
+                    try? fm.copyItem(at: srcPageDir, to: dstPageDir)
+                }
+            }
+        }
+    }
+
+    /// Evicts all in-memory decoded images and PDF documents (thumbnails, media images, custom covers, PDFs).
+    /// Invoked on low-memory warnings and after restoring a full-library backup snapshot from disk.
     public func clearAllMemoryCaches() {
         thumbnailCache.removeAllObjects()
         mediaImageCache.removeAllObjects()
         coverImageCache.removeAllObjects()
+        pdfDocumentCache.removeAllObjects()
     }
 
     public func deletePageStorage(pageID: UUID, in notebookID: UUID) {
@@ -744,9 +886,7 @@ public final class NoteStorageManager: @unchecked Sendable {
 
     public func deleteNotebookStorage(notebookID: UUID) {
         let dir = notebookDirectory(notebookID: notebookID)
-        thumbnailCache.removeAllObjects()
-        mediaImageCache.removeAllObjects()
-        coverImageCache.removeAllObjects()
+        clearAllMemoryCaches()
         ioQueue.sync {
             let fm = FileManager()
             if fm.fileExists(atPath: dir.path) {

@@ -199,7 +199,7 @@ public struct NotebookWorkspaceView: View {
                                 viewModel: canvasViewModel,
                                 activeAudioID: audioManager.activeAudioID,
                                 isAudioPlaying: audioManager.isPlaying,
-                                audioProgress: audioManager.progress,
+                                audioProgress: 0,
                                 onToggleAudioPlayback: { audioElement in
                                     toggleAudioPlayback(for: audioElement, on: page)
                                 },
@@ -228,12 +228,15 @@ public struct NotebookWorkspaceView: View {
                                 viewModel: canvasViewModel,
                                 activeAudioID: audioManager.activeAudioID,
                                 isAudioPlaying: audioManager.isPlaying,
-                                audioProgress: audioManager.progress,
+                                audioProgress: 0,
                                 onToggleAudioPlayback: { audioElement, targetPage in
                                     toggleAudioPlayback(for: audioElement, on: targetPage)
                                 },
                                 onAppendNewPage: {
                                     appendNewPageAtEnd()
+                                },
+                                onDropPDFURL: { droppedTempURL in
+                                    handleDroppedPDF(from: droppedTempURL)
                                 },
                                 onContainerReady: { container in
                                     canvasContainerBox.container = container
@@ -250,12 +253,15 @@ public struct NotebookWorkspaceView: View {
                                 viewModel: canvasViewModel,
                                 activeAudioID: audioManager.activeAudioID,
                                 isAudioPlaying: audioManager.isPlaying,
-                                audioProgress: audioManager.progress,
+                                audioProgress: 0,
                                 onToggleAudioPlayback: { audioElement, targetPage in
                                     toggleAudioPlayback(for: audioElement, on: targetPage)
                                 },
                                 onAppendNewPage: {
                                     appendNewPageAtEnd()
+                                },
+                                onDropPDFURL: { droppedTempURL in
+                                    handleDroppedPDF(from: droppedTempURL)
                                 },
                                 onContainerReady: { container in
                                     canvasContainerBox.container = container
@@ -443,6 +449,7 @@ public struct NotebookWorkspaceView: View {
         }
         .onDisappear {
             canvasViewModel.flushPendingSavesImmediately()
+            canvasViewModel.cancelAllPendingTasks()
             try? modelContext.save()
         }
         .onChange(of: notebook.id) { _, _ in

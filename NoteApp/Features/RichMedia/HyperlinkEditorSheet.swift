@@ -37,11 +37,13 @@ public struct HyperlinkEditorSheet: View {
     }
 
     private var orderedNotebooks: [Notebook] {
-        allNotebooks.sorted { lhs, rhs in
-            if lhs.id == currentNotebookID { return true }
-            if rhs.id == currentNotebookID { return false }
-            return lhs.updatedAt > rhs.updatedAt
-        }
+        allNotebooks
+            .filter { !$0.isTrashed }
+            .sorted { lhs, rhs in
+                if lhs.id == currentNotebookID { return true }
+                if rhs.id == currentNotebookID { return false }
+                return lhs.updatedAt > rhs.updatedAt
+            }
     }
 
     private var selectedNotebook: Notebook? {

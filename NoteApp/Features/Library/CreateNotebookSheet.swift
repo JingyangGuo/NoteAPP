@@ -7,6 +7,7 @@ import UIKit
 public struct CreateNotebookSheet: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.adaptiveMetrics) private var metrics
 
     public let editingNotebook: Notebook?
     public let destinationFolder: NoteFolder?
@@ -106,29 +107,32 @@ public struct CreateNotebookSheet: View {
         return trimmed.isEmpty ? "新建笔记本" : trimmed
     }
 
+    private var usesStackedLayout: Bool {
+        metrics.tier == .compact || metrics.tier == .narrow
+    }
+
     public var body: some View {
         NavigationStack {
-            HStack(spacing: 0) {
-                // Left Live Preview Stage (Cover + Inside Paper)
-                previewStage
-                    .frame(width: 280)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground))
-
-                Divider()
-
-                // Right Configuration Form
-                Form {
-                    titleSection
-                    customPhotoCoverSection
-                    coverBadgeSection
-                    if customCoverImage == nil {
-                        coverStyleSection
-                        coverColorSection
+            Group {
+                if usesStackedLayout {
+                    VStack(spacing: 0) {
+                        compactPreviewBanner
+                        Divider()
+                        configurationForm
                     }
-                    paperTemplateSection
-                    paperColorAndSizeSection
+                } else {
+                    HStack(spacing: 0) {
+                        // Left Live Preview Stage (Cover + Inside Paper)
+                        previewStage
+                            .frame(width: 280)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground))
+
+                        Divider()
+
+                        // Right Configuration Form
+                        configurationForm
+                    }
                 }
-                .formStyle(.grouped)
             }
             .navigationTitle(isEditing ? "自定义笔记本" : "新建笔记本")
             .navigationBarTitleDisplayMode(.inline)
@@ -145,6 +149,65 @@ public struct CreateNotebookSheet: View {
             }
         }
         .adaptiveSheetFrame(idealWidth: 720, idealHeight: 580)
+    }
+
+    private var configurationForm: some View {
+        Form {
+            titleSection
+            customPhotoCoverSection
+            coverBadgeSection
+            if customCoverImage == nil {
+                coverStyleSection
+                coverColorSection
+            }
+            paperTemplateSection
+            paperColorAndSizeSection
+        }
+        .formStyle(.grouped)
+    }
+
+    private var compactPreviewBanner: some View {
+        HStack(spacing: 14) {
+            NotebookCoverView(
+                title: resolvedTitle,
+                subtitle: coverSubtitle,
+                badgeSymbol: coverBadgeSymbol,
+                coverStyle: coverStyle,
+                primaryColorHex: coverColorHex,
+                accentColorHex: coverAccentColorHex,
+                customCoverImage: customCoverImage,
+                showTitleOverlayOnCustomImage: customCoverShowTitleOverlay,
+                customCoverDimOpacity: customCoverDimOpacity,
+                titleOffsetX: coverTitleOffsetX,
+                titleOffsetY: coverTitleOffsetY,
+                isTitleDraggable: false,
+                onTitleOffsetChanged: nil,
+                paperTemplate: paperTemplate,
+                pageCount: editingNotebook?.pageCount ?? 1,
+                isFavorite: editingNotebook?.isFavorite ?? false,
+                showsBadges: false
+            )
+            .frame(width: 72)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(resolvedTitle)
+                    .font(.subheadline.weight(.bold))
+                    .lineLimit(1)
+                Text("\(paperTemplate.displayName) · \(paperColor.displayName) · \(pageSize.displayName)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                if let folder = editingNotebook?.folder ?? destinationFolder {
+                    Label(folder.name, systemImage: folder.iconName)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Color(hex: folder.colorHex))
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
     }
 
     // MARK: - Left Preview Stage
@@ -563,11 +626,12 @@ public struct CreateNotebookSheet: View {
             }
 
             if applyPaperToExistingPages {
-                for page in notebook.pages where !page.hasPDFBackground {
+                for page in notebook.pages where page.deletedAt == nil && !page.hasPDFBackground {
                     page.paperTemplate = paperTemplate
                     page.paperColor = paperColor
+                    page.customTemplateID = nil
                     page.updatedAt = now
-                    NoteStorageManager.shared.invalidateThumbnailCache(
+                    NoteStorageManager.shared.deleteThumbnail(
                         for: page.id,
                         in: notebook.id,
                         fileName: page.thumbnailFileName
@@ -621,7 +685,7 @@ public struct CreateNotebookSheet: View {
         modelContext.insert(firstPage)
 
         try? modelContext.save()
-        PageThumbnailGenerator.generateAndSaveThumbnail(for: firstPage)
+        PageThumbnailGenerator.generateAndSaveThumbnailInBackground(for: firstPage)
 
         onCompleted?(newNotebook)
         dismiss()

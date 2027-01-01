@@ -20,7 +20,12 @@ public struct NotebookSearchSheet: View {
     @State private var selectedTab: SearchSheetTab = .fullTextSearch
     @State private var searchQuery: String = ""
     @State private var results: [NotebookSearchResult] = []
+    @State private var isSearching: Bool = false
+    @State private var searchTask: Task<Void, Never>?
     @State private var extractedPDFText: String = ""
+    @State private var didExtractPDFText: Bool = false
+    @State private var isExtractingPDFText: Bool = false
+    @State private var extractPDFTask: Task<Void, Never>?
     @State private var copiedBanner: Bool = false
 
     public init(
@@ -61,10 +66,14 @@ public struct NotebookSearchSheet: View {
                     Button("关闭") { dismiss() }
                 }
             }
-            .onAppear {
-                if let currentPage {
-                    extractedPDFText = NotebookSearchService.extractPDFPlainText(for: currentPage) ?? ""
+            .onChange(of: selectedTab) { _, newTab in
+                if newTab == .currentPDFText && !didExtractPDFText {
+                    loadCurrentPDFTextAsync()
                 }
+            }
+            .onDisappear {
+                searchTask?.cancel()
+                extractPDFTask?.cancel()
             }
         }
         .adaptiveSheetFrame(idealWidth: 560, idealHeight: 500)
@@ -80,12 +89,17 @@ public struct NotebookSearchSheet: View {
                 TextField("搜索 PDF 文字、手写 OCR 笔记、富文本或标签…", text: $searchQuery)
                     .textFieldStyle(.plain)
                     .onSubmit {
-                        runSearch()
+                        runSearchImmediately()
                     }
-                if !searchQuery.isEmpty {
+                if isSearching {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if !searchQuery.isEmpty {
                     Button {
+                        searchTask?.cancel()
                         searchQuery = ""
                         results = []
+                        isSearching = false
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
@@ -93,7 +107,7 @@ public struct NotebookSearchSheet: View {
                     .buttonStyle(.plain)
                 }
                 Button("搜索") {
-                    runSearch()
+                    runSearchImmediately()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -109,6 +123,14 @@ public struct NotebookSearchSheet: View {
                     systemImage: "doc.text.magnifyingglass",
                     description: Text("同时检索导入的 PDF 内文（点击直接高亮定位）、离线手写识别文字、富文本框及页面标签。")
                 )
+            } else if isSearching && results.isEmpty {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在检索本笔记本的 PDF、手写与富文本内容…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if results.isEmpty {
                 ContentUnavailableView(
                     "未找到「\(searchQuery)」",
@@ -157,8 +179,8 @@ public struct NotebookSearchSheet: View {
                 }
             }
         }
-        .onChange(of: searchQuery) { _, _ in
-            runSearch()
+        .onChange(of: searchQuery) { _, newValue in
+            scheduleDebouncedSearch(for: newValue)
         }
     }
 
@@ -166,7 +188,15 @@ public struct NotebookSearchSheet: View {
 
     private var pdfTextExtractionTabContent: some View {
         VStack(spacing: 12) {
-            if extractedPDFText.isEmpty {
+            if isExtractingPDFText {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在提取当前页 PDF 文本…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if extractedPDFText.isEmpty {
                 ContentUnavailableView(
                     "当前页无内置 PDF 文本",
                     systemImage: "doc.plaintext",
@@ -218,7 +248,65 @@ public struct NotebookSearchSheet: View {
         }
     }
 
-    private func runSearch() {
-        results = NotebookSearchService.search(query: searchQuery, in: notebook)
+    private func scheduleDebouncedSearch(for rawQuery: String) {
+        searchTask?.cancel()
+        let cleaned = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            isSearching = false
+            results = []
+            return
+        }
+        isSearching = true
+        searchTask = Task {
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            let hits = await NotebookSearchService.searchAsync(query: cleaned, in: notebook)
+            guard !Task.isCancelled else { return }
+            results = hits
+            isSearching = false
+        }
+    }
+
+    private func runSearchImmediately() {
+        searchTask?.cancel()
+        let cleaned = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            isSearching = false
+            results = []
+            return
+        }
+        isSearching = true
+        searchTask = Task {
+            let hits = await NotebookSearchService.searchAsync(query: cleaned, in: notebook)
+            guard !Task.isCancelled else { return }
+            results = hits
+            isSearching = false
+        }
+    }
+
+    private func loadCurrentPDFTextAsync() {
+        guard let page = currentPage,
+              let notebookID = page.notebook?.id,
+              let pdfName = page.pdfBackgroundFileName,
+              let pdfIdx = page.pdfBackgroundPageIndex else {
+            didExtractPDFText = true
+            extractedPDFText = ""
+            return
+        }
+        extractPDFTask?.cancel()
+        isExtractingPDFText = true
+        extractPDFTask = Task {
+            let text = await Task.detached(priority: .userInitiated) { () -> String in
+                guard let pdfDoc = NoteStorageManager.shared.loadUncachedPDFDocument(fileName: pdfName, in: notebookID),
+                      let pdfPage = pdfDoc.page(at: pdfIdx) else {
+                    return ""
+                }
+                return pdfPage.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            }.value
+            guard !Task.isCancelled else { return }
+            extractedPDFText = text
+            didExtractPDFText = true
+            isExtractingPDFText = false
+        }
     }
 }

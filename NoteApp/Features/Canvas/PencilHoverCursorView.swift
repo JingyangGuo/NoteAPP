@@ -134,13 +134,15 @@ public final class PencilHoverCursorView: UIView {
 
         CATransaction.commit()
 
-        if isHidden || alpha < 0.99 {
+        let targetAlpha = max(0.45, 1.0 - lastZOffset * 0.35)
+        if isHidden {
             isHidden = false
+            alpha = 0
             UIView.animate(withDuration: 0.12, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
-                self.alpha = max(0.45, 1.0 - self.lastZOffset * 0.35)
+                self.alpha = targetAlpha
             }
         } else {
-            alpha = max(0.45, 1.0 - lastZOffset * 0.35)
+            alpha = targetAlpha
         }
     }
 

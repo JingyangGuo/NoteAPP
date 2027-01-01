@@ -3,6 +3,8 @@ import SwiftUI
 /// Sleek floating mini audio playback bar docked at the bottom of the notebook workspace
 /// whenever an embedded audio attachment is active, supporting scrubbing, ±10s skip, and variable speed.
 public struct AudioMiniPlayerOverlayView: View {
+    @Environment(\.adaptiveMetrics) private var metrics
+
     public let playerManager: AudioPlayerManager
     public var onJumpToMarkerPage: ((AudioTimestampMarker) -> Void)?
 
@@ -57,7 +59,7 @@ public struct AudioMiniPlayerOverlayView: View {
                 .frame(maxWidth: 620)
             }
 
-            HStack(spacing: 14) {
+            HStack(spacing: metrics.tier == .compact ? 8 : 14) {
             // Play / Pause circle button
             Button {
                 if playerManager.isPlaying {
@@ -68,32 +70,34 @@ public struct AudioMiniPlayerOverlayView: View {
                 HapticFeedbackEngine.shared.toolSelected()
             } label: {
                 Image(systemName: playerManager.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 16, weight: .bold))
+                    .font(.system(size: metrics.tier == .compact ? 14 : 16, weight: .bold))
                     .foregroundStyle(.white)
-                    .frame(width: 38, height: 38)
+                    .frame(width: metrics.tier == .compact ? 34 : 38, height: metrics.tier == .compact ? 34 : 38)
                     .background(Color.accentColor, in: Circle())
             }
             .buttonStyle(.plain)
 
-            // Skip -10s / +10s
-            HStack(spacing: 6) {
-                Button {
-                    playerManager.skip(by: -10)
-                } label: {
-                    Image(systemName: "gobackward.10")
-                        .font(.body.weight(.semibold))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+            // Skip -10s / +10s (hidden only in ultra-compact Slide Over so title & scrubber stay crisp)
+            if metrics.tier != .compact {
+                HStack(spacing: 6) {
+                    Button {
+                        playerManager.skip(by: -10)
+                    } label: {
+                        Image(systemName: "gobackward.10")
+                            .font(.body.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
 
-                Button {
-                    playerManager.skip(by: 10)
-                } label: {
-                    Image(systemName: "goforward.10")
-                        .font(.body.weight(.semibold))
+                    Button {
+                        playerManager.skip(by: 10)
+                    } label: {
+                        Image(systemName: "goforward.10")
+                            .font(.body.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
             }
 
             // Title & Scrubber Slider
@@ -102,10 +106,11 @@ public struct AudioMiniPlayerOverlayView: View {
                     Label(playerManager.activeTitle.isEmpty ? "音频附件" : playerManager.activeTitle, systemImage: "waveform")
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
-                    Spacer()
+                    Spacer(minLength: 4)
                     Text("\(AudioPlayerManager.formatTime(displayedProgress * playerManager.duration)) / \(AudioPlayerManager.formatTime(playerManager.duration))")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
                 Slider(
@@ -132,7 +137,7 @@ public struct AudioMiniPlayerOverlayView: View {
                 .controlSize(.mini)
                 .tint(.accentColor)
             }
-            .frame(minWidth: 200, maxWidth: 320)
+            .frame(minWidth: metrics.tier == .compact ? 96 : 160, maxWidth: 320)
 
             // Playback Speed Pill
             Button {
@@ -142,7 +147,7 @@ public struct AudioMiniPlayerOverlayView: View {
                 Text(formatRate(playerManager.playbackRate))
                     .font(.caption.monospacedDigit().weight(.bold))
                     .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, metrics.tier == .compact ? 7 : 9)
                     .padding(.vertical, 5)
                     .background(Color.accentColor.opacity(0.14), in: Capsule())
             }
@@ -158,8 +163,8 @@ public struct AudioMiniPlayerOverlayView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, metrics.tier == .compact ? 10 : 16)
+        .padding(.vertical, metrics.tier == .compact ? 8 : 10)
         .background(.ultraThickMaterial, in: Capsule())
         .overlay(
             Capsule()

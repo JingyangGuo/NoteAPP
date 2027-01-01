@@ -34,6 +34,22 @@ public final class CustomTemplateManager {
     private let directoryURL: URL
     private let manifestURL: URL
     private let imageCache = NSCache<NSString, UIImage>()
+    private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
+
+    /// Thread-safe static image cache used by `drawCustomTemplateByID` so `PaperBackgroundView.draw`
+    /// never re-reads and re-decodes full JPG template images from disk on every redraw.
+    private nonisolated(unsafe) static let staticImageCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 24
+        cache.totalCostLimit = 24 * 1024 * 1024 // ~24 MB
+        return cache
+    }()
+
+    private nonisolated(unsafe) static let staticPDFCache: NSCache<NSString, PDFDocument> = {
+        let cache = NSCache<NSString, PDFDocument>()
+        cache.countLimit = 10
+        return cache
+    }()
 
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -43,8 +59,29 @@ public final class CustomTemplateManager {
             .appendingPathComponent("CustomTemplates", isDirectory: true)
         self.manifestURL = directoryURL.appendingPathComponent("manifest.json", isDirectory: false)
         try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-        imageCache.countLimit = 40
+        imageCache.countLimit = 30
+        imageCache.totalCostLimit = 30 * 1024 * 1024 // ~30 MB
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Self.clearStaticRenderCaches()
+            Task { @MainActor in
+                self?.imageCache.removeAllObjects()
+            }
+        }
         loadManifest()
+    }
+
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func estimatedImageCost(_ image: UIImage) -> Int {
+        max(1, Int(image.size.width * image.scale * image.size.height * image.scale) * 4)
     }
 
     public func template(forID id: String?) -> CustomPaperTemplate? {
@@ -69,7 +106,10 @@ public final class CustomTemplateManager {
         let renderedImage: UIImage
         if longest > maxSide || image.imageOrientation != .up {
             let scale = min(1.0, maxSide / max(1, longest))
-            let target = CGSize(width: floor(image.size.width * scale), height: floor(image.size.height * scale))
+            let target = CGSize(
+                width: max(1, floor(image.size.width * scale)),
+                height: max(1, floor(image.size.height * scale))
+            )
             let fmt = UIGraphicsImageRendererFormat()
             fmt.scale = 1.0
             renderedImage = UIGraphicsImageRenderer(size: target, format: fmt).image { _ in
@@ -84,7 +124,7 @@ public final class CustomTemplateManager {
         }
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         try data.write(to: destURL, options: [.atomic])
-        imageCache.setObject(renderedImage, forKey: id as NSString)
+        imageCache.setObject(renderedImage, forKey: id as NSString, cost: estimatedImageCost(renderedImage))
 
         let canvasWidth: Double = 820
         let aspect = Double(renderedImage.size.height / max(1, renderedImage.size.width))
@@ -171,6 +211,8 @@ public final class CustomTemplateManager {
         guard let idx = templates.firstIndex(where: { $0.id == id }) else { return }
         let removed = templates.remove(at: idx)
         imageCache.removeObject(forKey: removed.id as NSString)
+        Self.staticImageCache.removeObject(forKey: removed.id as NSString)
+        Self.staticPDFCache.removeObject(forKey: removed.id as NSString)
         try? FileManager.default.removeItem(at: fileURL(for: removed))
         saveManifest()
     }
@@ -186,7 +228,7 @@ public final class CustomTemplateManager {
         guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else {
             return nil
         }
-        imageCache.setObject(img, forKey: template.id as NSString)
+        imageCache.setObject(img, forKey: template.id as NSString, cost: estimatedImageCost(img))
         return img
     }
 
@@ -203,6 +245,23 @@ public final class CustomTemplateManager {
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             let rect = CGRect(origin: .zero, size: size)
             drawCustomTemplate(template, in: ctx.cgContext, rect: rect)
+        }
+    }
+
+    /// Thread-safe preview thumbnail renderer for background SwiftUI `.task` loading without stalling `@MainActor`.
+    public nonisolated static func renderPreviewThumbnailOffMain(
+        for template: CustomPaperTemplate,
+        size: CGSize = CGSize(width: 140, height: 196)
+    ) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2.0
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            let rect = CGRect(origin: .zero, size: size)
+            if !drawCustomTemplateByID(template.id, in: ctx.cgContext, rect: rect) {
+                ctx.cgContext.setFillColor(UIColor.white.cgColor)
+                ctx.cgContext.fill(rect)
+            }
         }
     }
 
@@ -223,38 +282,72 @@ public final class CustomTemplateManager {
         }
     }
 
-    /// Thread-safe static helper for drawing a custom template directly by ID from disk if needed.
+    /// Thread-safe static helper for drawing a custom template directly by ID from disk with bounded bitmap caching.
     public nonisolated static func drawCustomTemplateByID(
         _ templateID: String,
         in context: CGContext,
         rect: CGRect
     ) -> Bool {
+        let key = templateID as NSString
+        if let cachedImage = staticImageCache.object(forKey: key) {
+            drawFittedImage(cachedImage, in: context, rect: rect)
+            return true
+        }
+
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let dir = appSupport
             .appendingPathComponent("NoteAppData", isDirectory: true)
             .appendingPathComponent("CustomTemplates", isDirectory: true)
+
         let pdfURL = dir.appendingPathComponent("\(templateID).pdf")
-        if FileManager.default.fileExists(atPath: pdfURL.path),
-           let pdfPage = PDFDocument(url: pdfURL)?.page(at: 0) {
-            PaperTemplateRenderer.drawPDFPage(pdfPage, in: context, rect: rect)
-            return true
+        if FileManager.default.fileExists(atPath: pdfURL.path) {
+            let pdfDoc: PDFDocument?
+            if Thread.isMainThread {
+                if let cachedDoc = staticPDFCache.object(forKey: key) {
+                    pdfDoc = cachedDoc
+                } else if let loaded = PDFDocument(url: pdfURL) {
+                    staticPDFCache.setObject(loaded, forKey: key)
+                    pdfDoc = loaded
+                } else {
+                    pdfDoc = nil
+                }
+            } else {
+                // Off-main-thread callers load a fresh task-local PDFDocument to keep PDFKit thread-safe
+                pdfDoc = PDFDocument(url: pdfURL)
+            }
+            if let pdfPage = pdfDoc?.page(at: 0) {
+                PaperTemplateRenderer.drawPDFPage(pdfPage, in: context, rect: rect)
+                return true
+            }
         }
+
         let jpgURL = dir.appendingPathComponent("\(templateID).jpg")
         if FileManager.default.fileExists(atPath: jpgURL.path),
            let data = try? Data(contentsOf: jpgURL),
            let image = UIImage(data: data) {
-            context.saveGState()
-            context.setFillColor(UIColor.white.cgColor)
-            context.fill(rect)
-            context.clip(to: rect)
-            UIGraphicsPushContext(context)
-            image.draw(in: rect)
-            UIGraphicsPopContext()
-            context.restoreGState()
+            let cost = max(1, Int(image.size.width * image.scale * image.size.height * image.scale) * 4)
+            staticImageCache.setObject(image, forKey: key, cost: cost)
+            drawFittedImage(image, in: context, rect: rect)
             return true
         }
         return false
+    }
+
+    private nonisolated static func drawFittedImage(_ image: UIImage, in context: CGContext, rect: CGRect) {
+        context.saveGState()
+        context.setFillColor(UIColor.white.cgColor)
+        context.fill(rect)
+        context.clip(to: rect)
+        UIGraphicsPushContext(context)
+        image.draw(in: rect)
+        UIGraphicsPopContext()
+        context.restoreGState()
+    }
+
+    private nonisolated static func clearStaticRenderCaches() {
+        staticImageCache.removeAllObjects()
+        staticPDFCache.removeAllObjects()
     }
 
     // MARK: - Persistence
@@ -262,6 +355,7 @@ public final class CustomTemplateManager {
     /// Reloads template metadata from disk and purges cached template bitmaps (used after backup restore).
     public func reloadFromDisk() {
         imageCache.removeAllObjects()
+        Self.clearStaticRenderCaches()
         loadManifest()
     }
 

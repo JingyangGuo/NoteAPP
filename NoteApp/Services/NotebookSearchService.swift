@@ -86,6 +86,23 @@ public enum NotebookSearchService {
         return scanNotebookSnapshot(snapshot, query: query, sourceFilter: nil, storage: storage)
     }
 
+    /// Asynchronously searches a single notebook off `@MainActor` with cooperative cancellation
+    /// so live typing in `NotebookSearchSheet` never stalls the keyboard on large PDFs.
+    @MainActor
+    public static func searchAsync(
+        query rawQuery: String,
+        in notebook: Notebook,
+        storage: NoteStorageManager = .shared
+    ) async -> [NotebookSearchResult] {
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+
+        let snapshot = makeNotebookSnapshot(notebook)
+        return await Task.detached(priority: .userInitiated) {
+            scanNotebookSnapshot(snapshot, query: query, sourceFilter: nil, storage: storage)
+        }.value
+    }
+
     /// Asynchronously searches across all provided active notebooks off `@MainActor`
     /// with PDF `findString` caching and cooperative cancellation.
     @MainActor
@@ -229,7 +246,7 @@ public enum NotebookSearchService {
                 if let cached = loadedPDFCache[pdfName] {
                     pdfDoc = cached
                 } else {
-                    pdfDoc = storage.loadPDFDocument(fileName: pdfName, in: notebook.id)
+                    pdfDoc = storage.loadUncachedPDFDocument(fileName: pdfName, in: notebook.id)
                     if let pdfDoc { loadedPDFCache[pdfName] = pdfDoc }
                 }
 
@@ -338,31 +355,18 @@ public enum NotebookSearchService {
         return pdfPage.string?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Maps a PDF-space `CGRect` (bottom-left origin) through the exact same `CGPDFPage.getDrawingTransform`
-    /// used by `PaperTemplateRenderer` into top-left `NotePage.pageSize` canvas coordinates!
+    /// Delegates directly to `PaperTemplateRenderer.convertPDFRectToCanvasRect` so search highlight rects
+    /// match `drawPDFPage` 1:1 (including scale-up on A4/Letter PDFs, rotation, and cropBox offsets).
     private static func convertPDFRectToPageCanvasSpace(
         _ pdfRect: CGRect,
         pdfPage: PDFPage,
         targetCanvasSize: CGSize
     ) -> CGRect {
-        let localRect = CGRect(origin: .zero, size: targetCanvasSize)
-        if let cgPage = pdfPage.pageRef {
-            let drawTransform = cgPage.getDrawingTransform(
-                .cropBox,
-                rect: localRect,
-                rotate: 0,
-                preserveAspectRatio: true
-            )
-            let inFlippedPDF = pdfRect.applying(drawTransform)
-            // Unflip vertically into UIKit top-left canvas space
-            return CGRect(
-                x: inFlippedPDF.minX,
-                y: targetCanvasSize.height - inFlippedPDF.maxY,
-                width: inFlippedPDF.width,
-                height: inFlippedPDF.height
-            ).insetBy(dx: -3, dy: -2)
-        }
-        return .zero
+        guard targetCanvasSize.width > 1, targetCanvasSize.height > 1 else { return .zero }
+        let canvasRect = CGRect(origin: .zero, size: targetCanvasSize)
+        let mapped = PaperTemplateRenderer.convertPDFRectToCanvasRect(pdfRect, on: pdfPage, in: canvasRect)
+        guard mapped.width > 0.5, mapped.height > 0.5 else { return .zero }
+        return mapped.insetBy(dx: -3, dy: -2)
     }
 
     private static func extractSnippet(containing query: String, from fullText: String) -> String {

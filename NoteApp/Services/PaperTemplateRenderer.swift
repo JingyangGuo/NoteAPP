@@ -36,8 +36,56 @@ public enum PaperTemplateRenderer {
         drawPaperTemplate(template, paperColor: paperColor, in: context, rect: rect)
     }
 
-    /// Draws a `PDFPage` properly oriented and aspect-fitted into a UIKit-flipped (top-left origin) `CGContext`.
+    /// Computes the exact aspect-fit `CGAffineTransform` mapping a `PDFPage`'s `.cropBox`
+    /// (honoring `/Rotate` and non-zero `cropBox.origin` via `PDFPage.transform(for: .cropBox)`)
+    /// into `localRect` (PDF bottom-left Y-up coordinates).
+    /// Unlike `CGPDFPage.getDrawingTransform`, this scales BOTH up and down so standard A4 (595×842)
+    /// and Letter (612×792) PDFs fill 820pt+ canvases without white borders, matching `NotebookSearchService` 1:1.
+    public static func pdfPageDrawingTransform(for pdfPage: PDFPage, in localRect: CGRect) -> CGAffineTransform {
+        let cropBox = pdfPage.bounds(for: .cropBox)
+        guard cropBox.width > 0.5, cropBox.height > 0.5,
+              localRect.width > 0.5, localRect.height > 0.5 else {
+            return .identity
+        }
+
+        let baseTransform = pdfPage.transform(for: .cropBox)
+        let orientedBounds = cropBox.applying(baseTransform)
+        let effectiveW = max(1, orientedBounds.width)
+        let effectiveH = max(1, orientedBounds.height)
+
+        let scale = min(localRect.width / effectiveW, localRect.height / effectiveH)
+        let offsetX = localRect.minX + (localRect.width - effectiveW * scale) * 0.5 - orientedBounds.minX * scale
+        let offsetY = localRect.minY + (localRect.height - effectiveH * scale) * 0.5 - orientedBounds.minY * scale
+        let aspectFit = CGAffineTransform(translationX: offsetX, y: offsetY).scaledBy(x: scale, y: scale)
+
+        return baseTransform.concatenating(aspectFit)
+    }
+
+    /// Converts a rectangle in PDF page coordinates (e.g. `PDFSelection.bounds(for:)`) into
+    /// UIKit top-left canvas coordinates matching `drawPDFPage(_:in:rect:)` 1:1.
+    public static func convertPDFRectToCanvasRect(
+        _ pdfRect: CGRect,
+        on pdfPage: PDFPage,
+        in canvasRect: CGRect
+    ) -> CGRect {
+        let localRect = CGRect(origin: .zero, size: canvasRect.size)
+        let pdfTransform = pdfPageDrawingTransform(for: pdfPage, in: localRect)
+        let transformedInPDFSpace = pdfRect.applying(pdfTransform)
+        return CGRect(
+            x: canvasRect.minX + transformedInPDFSpace.minX,
+            y: canvasRect.maxY - transformedInPDFSpace.maxY,
+            width: transformedInPDFSpace.width,
+            height: transformedInPDFSpace.height
+        )
+    }
+
+    /// Draws a `PDFPage` properly oriented and aspect-fitted (supporting both scale-up and scale-down)
+    /// into a UIKit-flipped (top-left origin) `CGContext`.
     public static func drawPDFPage(_ pdfPage: PDFPage, in context: CGContext, rect: CGRect) {
+        guard rect.width > 1, rect.height > 1,
+              rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.width.isFinite, rect.height.isFinite else { return }
+
         context.saveGState()
         defer { context.restoreGState() }
 
@@ -54,20 +102,17 @@ public enum PaperTemplateRenderer {
         context.interpolationQuality = .high
 
         if let cgPage = pdfPage.pageRef {
-            let transform = cgPage.getDrawingTransform(
-                .cropBox,
-                rect: localRect,
-                rotate: 0,
-                preserveAspectRatio: true
-            )
+            let transform = pdfPageDrawingTransform(for: pdfPage, in: localRect)
             context.concatenate(transform)
             context.drawPDFPage(cgPage)
         } else {
-            let pageBounds = pdfPage.bounds(for: .cropBox)
-            if pageBounds.width > 0 && pageBounds.height > 0 {
-                let scale = min(localRect.width / pageBounds.width, localRect.height / pageBounds.height)
-                let offsetX = (localRect.width - pageBounds.width * scale) * 0.5
-                let offsetY = (localRect.height - pageBounds.height * scale) * 0.5
+            // `PDFPage.draw(with:to:)` applies `pdfPage.transform(for: .cropBox)` internally,
+            // so only apply the centered aspect-fit scale/offset here.
+            let orientedBounds = pdfPage.bounds(for: .cropBox).applying(pdfPage.transform(for: .cropBox))
+            if orientedBounds.width > 0.5 && orientedBounds.height > 0.5 {
+                let scale = min(localRect.width / orientedBounds.width, localRect.height / orientedBounds.height)
+                let offsetX = (localRect.width - orientedBounds.width * scale) * 0.5
+                let offsetY = (localRect.height - orientedBounds.height * scale) * 0.5
                 context.translateBy(x: offsetX, y: offsetY)
                 context.scaleBy(x: scale, y: scale)
             }
@@ -82,6 +127,10 @@ public enum PaperTemplateRenderer {
         in context: CGContext,
         rect: CGRect
     ) {
+        guard rect.width > 1, rect.height > 1,
+              rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.width.isFinite, rect.height.isFinite else { return }
+
         context.saveGState()
         defer { context.restoreGState() }
 
@@ -425,6 +474,59 @@ public enum PaperTemplateRenderer {
 
     // MARK: - Rasterized Convenience Image
 
+    // MARK: - Bounded Memory Cache for Paper Previews
+
+    private final class PreviewCacheBox: @unchecked Sendable {
+        let cache = NSCache<NSString, UIImage>()
+        nonisolated(unsafe) private var memoryObserver: NSObjectProtocol?
+
+        init() {
+            cache.countLimit = 48
+            cache.totalCostLimit = 24 * 1024 * 1024
+            memoryObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.cache.removeAllObjects()
+            }
+        }
+    }
+
+    private static let previewCacheBox = PreviewCacheBox()
+
+    /// Renders (or retrieves from a bounded memory cache) a paper template preview bitmap.
+    public static func cachedTemplatePreviewImage(
+        size: CGSize,
+        scale: CGFloat = 2.0,
+        template: PaperTemplate,
+        paperColor: PaperColor
+    ) -> UIImage {
+        let safeW = size.width.isFinite ? min(2048, max(60, size.width)) : 60
+        let safeH = size.height.isFinite ? min(2048, max(80, size.height)) : 80
+        let safeScale = scale.isFinite ? min(3.0, max(1.0, scale)) : 2.0
+
+        // Quantize to 4pt buckets so subtle SwiftUI layout jitter always hits the cache.
+        let qW = max(60, round(safeW / 4.0) * 4.0)
+        let qH = max(80, round(safeH / 4.0) * 4.0)
+        let bucketSize = CGSize(width: qW, height: qH)
+        let key = "\(template.rawValue)-\(paperColor.rawValue)-\(Int(qW))x\(Int(qH))-\(Int(round(safeScale * 10)))" as NSString
+
+        if let cached = previewCacheBox.cache.object(forKey: key) {
+            return cached
+        }
+
+        let image = renderBackgroundImage(
+            size: bucketSize,
+            scale: safeScale,
+            template: template,
+            paperColor: paperColor
+        )
+        let cost = max(1, Int(bucketSize.width * safeScale * bucketSize.height * safeScale * 4))
+        previewCacheBox.cache.setObject(image, forKey: key, cost: cost)
+        return image
+    }
+
     /// Renders a paper template (or PDF page) into a crisp `UIImage` for previews or thumbnails.
     public static func renderBackgroundImage(
         size: CGSize,
@@ -434,14 +536,19 @@ public enum PaperTemplateRenderer {
         pdfDocument: PDFDocument? = nil,
         pdfPageIndex: Int? = nil
     ) -> UIImage {
+        let safeSize = CGSize(
+            width: max(1, size.width.isFinite ? size.width : 1),
+            height: max(1, size.height.isFinite ? size.height : 1)
+        )
+        let safeScale = max(1.0, scale.isFinite ? scale : 2.0)
         let format = UIGraphicsImageRendererFormat()
-        format.scale = scale
+        format.scale = safeScale
         format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let renderer = UIGraphicsImageRenderer(size: safeSize, format: format)
         return renderer.image { rendererContext in
             drawPageBackground(
                 in: rendererContext.cgContext,
-                rect: CGRect(origin: .zero, size: size),
+                rect: CGRect(origin: .zero, size: safeSize),
                 template: template,
                 paperColor: paperColor,
                 pdfDocument: pdfDocument,
@@ -468,11 +575,15 @@ public final class PaperBackgroundView: UIView {
     }
 
     public var pdfDocument: PDFDocument? {
-        didSet { setNeedsDisplay() }
+        didSet {
+            if oldValue !== pdfDocument { setNeedsDisplay() }
+        }
     }
 
     public var pdfPageIndex: Int? {
-        didSet { setNeedsDisplay() }
+        didSet {
+            if oldValue != pdfPageIndex { setNeedsDisplay() }
+        }
     }
 
     public var customTemplateID: String? {
@@ -546,7 +657,7 @@ public struct PaperTemplatePreviewView: View {
                 width: max(60, proxy.size.width),
                 height: max(80, proxy.size.height)
             )
-            let image = PaperTemplateRenderer.renderBackgroundImage(
+            let image = PaperTemplateRenderer.cachedTemplatePreviewImage(
                 size: renderSize,
                 scale: 2.0,
                 template: template,

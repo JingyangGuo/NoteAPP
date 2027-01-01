@@ -148,11 +148,17 @@ public struct TrashBinView: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    Button("恢复") {
-                                        TrashBinManager.restorePage(page, in: modelContext)
+                                    if page.notebook != nil {
+                                        Button("恢复") {
+                                            TrashBinManager.restorePage(page, in: modelContext)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                    } else {
+                                        Text("原笔记已删")
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
 
                                     Button("彻底删除", role: .destructive) {
                                         TrashBinManager.permanentlyDeletePage(page, in: modelContext)

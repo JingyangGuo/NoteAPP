@@ -27,6 +27,7 @@ public struct PDFExportSheet: View {
     @State private var isPresentingFileExporter: Bool = false
     @State private var isPresentingInlinePreview: Bool = false
     @State private var isExporting: Bool = false
+    @State private var exportTask: Task<Void, Never>?
     @State private var statusBanner: String?
     @State private var errorMessage: String?
 
@@ -308,6 +309,9 @@ public struct PDFExportSheet: View {
                     ExportedPDFPreviewSheet(fileURL: url, title: notebook.title)
                 }
             }
+            .onDisappear {
+                exportTask?.cancel()
+            }
         }
         .frame(
             minWidth: metrics.safeSheetMinWidth(ideal: 520),
@@ -333,6 +337,7 @@ public struct PDFExportSheet: View {
         let pagesToExport = selectedPages
         guard !pagesToExport.isEmpty else { return }
 
+        exportTask?.cancel()
         isExporting = true
         errorMessage = nil
         statusBanner = nil
@@ -345,24 +350,23 @@ public struct PDFExportSheet: View {
             quality: quality
         )
 
-        Task { @MainActor in
-            // Yield a render tick so SwiftUI paints the ProgressView spinner before PDF compositing runs.
-            await Task.yield()
-            try? await Task.sleep(for: .milliseconds(30))
-
+        exportTask = Task { @MainActor in
             do {
-                let result = try PDFExportService.exportNotebook(
+                let result = try await PDFExportService.exportNotebookAsync(
                     notebook: notebook,
                     pages: pagesToExport,
                     options: options
                 )
+                guard !Task.isCancelled else { return }
                 exportResult = result
                 HapticFeedbackEngine.shared.tapePathCompleted(at: .zero)
 
                 // Reserved post-export interstitial Ad SDK hook (auto-skipped for VIP or disabled config)
                 _ = await AdManager.shared.presentInterstitialIfEligible(for: .pdfExportInterstitial)
             } catch {
-                errorMessage = "PDF 导出失败：\(error.localizedDescription)"
+                if !Task.isCancelled {
+                    errorMessage = "PDF 导出失败：\(error.localizedDescription)"
+                }
             }
             isExporting = false
         }

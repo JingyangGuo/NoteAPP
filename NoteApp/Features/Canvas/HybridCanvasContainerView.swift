@@ -76,12 +76,17 @@ public final class HybridCanvasContainerView: UIView {
     private var lastAppliedInkUndoToken: UUID?
     private var lastAppliedInkRedoToken: UUID?
     private var isProgrammaticallyUpdatingDrawing: Bool = false
+    private var isExecutingInkUndoRedo: Bool = false
     private var isZoomWindowVisible: Bool = false
     private var previousNonEraserTool: PKTool = PKInkingTool(.pen, color: UIColor(hex: "#1D2433"), width: 4.0)
     private var hasPerformedInitialFit: Bool = false
     private var lastFitZoomScale: CGFloat = 1.0
     private var lastBoundsSize: CGSize = .zero
     private weak var activeFlipOverlayView: UIView?
+    private let audioProgressObserverID = UUID()
+    private var isAudioProgressObserverRegistered: Bool = false
+    private var lastSearchHighlightPageID: UUID?
+    private var lastSearchHighlightRects: [CGRect] = []
 
     // MARK: - Init
 
@@ -275,9 +280,9 @@ public final class HybridCanvasContainerView: UIView {
 
         setupDropInteraction()
 
-        // Attach PencilKit ToolPicker observers (both main canvas and zoom window mirror native tool changes)
+        // Attach PencilKit ToolPicker observers to main canvas + self only (never zoom canvas directly,
+        // otherwise toggling PencilKit's ruler mirrors the ruler into the compact zoom writing window!).
         toolPicker.addObserver(pkCanvasView)
-        toolPicker.addObserver(zoomWritingWindowView.canvasView)
         toolPicker.addObserver(self)
     }
 
@@ -355,12 +360,56 @@ public final class HybridCanvasContainerView: UIView {
         super.didMoveToWindow()
         if window != nil {
             HapticFeedbackEngine.shared.attach(to: self)
+            pencilController.attach(to: self)
+            syncAudioProgressObserverRegistration()
             if let vm = viewModel {
                 syncModeAndToolPicker(from: vm)
             }
         } else {
+            cancelShapeHoldTimer()
+            zoomWritingWindowView.cancelAutoAdvanceTimer()
+            scribbleToTextOverlay.clearPendingStrokes()
+            laserPointerOverlay.clearTrails()
+            unregisterAudioProgressObserver()
             toolPicker.setVisible(false, forFirstResponder: pkCanvasView)
+            HapticFeedbackEngine.shared.detach(from: self)
         }
+    }
+
+    /// Invoked from `HybridCanvasRepresentable.dismantleUIView` on `@MainActor` to release all observers & timers.
+    public func prepareForTeardown() {
+        cancelShapeHoldTimer()
+        zoomWritingWindowView.cancelAutoAdvanceTimer()
+        scribbleToTextOverlay.clearPendingStrokes()
+        laserPointerOverlay.clearTrails()
+        unregisterAudioProgressObserver()
+        pencilController.detach()
+        toolPicker.setVisible(false, forFirstResponder: pkCanvasView)
+        toolPicker.removeObserver(pkCanvasView)
+        toolPicker.removeObserver(self)
+        HapticFeedbackEngine.shared.detach(from: self)
+    }
+
+    private func syncAudioProgressObserverRegistration() {
+        let shouldObserve = (window != nil) && interactiveOverlayView.hasAudioElements
+        if shouldObserve && !isAudioProgressObserverRegistered {
+            isAudioProgressObserverRegistered = true
+            AudioPlayerManager.shared.addProgressObserver(id: audioProgressObserverID) { [weak self] activeID, playing, progress in
+                self?.interactiveOverlayView.updateAudioPlaybackUI(
+                    activeAudioID: activeID,
+                    isPlaying: playing,
+                    progress: progress
+                )
+            }
+        } else if !shouldObserve && isAudioProgressObserverRegistered {
+            unregisterAudioProgressObserver()
+        }
+    }
+
+    private func unregisterAudioProgressObserver() {
+        guard isAudioProgressObserverRegistered else { return }
+        isAudioProgressObserverRegistered = false
+        AudioPlayerManager.shared.removeProgressObserver(id: audioProgressObserverID)
     }
 
     public override func layoutSubviews() {
@@ -482,11 +531,12 @@ public final class HybridCanvasContainerView: UIView {
             pdfPageIndex: paperBackgroundView.pdfPageIndex,
             resetTargetOrigin: pageChanged
         )
-        zoomWritingWindowView.syncInputPolicy(allowsFingerDrawing: viewModel.allowsFingerDrawing, isDarkPaper: isDarkPaper)
+        if pageChanged || isZoomWindowVisible || viewModel.isZoomWindowActive {
+            zoomWritingWindowView.syncInputPolicy(allowsFingerDrawing: viewModel.allowsFingerDrawing, isDarkPaper: isDarkPaper)
+        }
         if pageChanged {
             zoomWritingWindowView.syncDrawing(pkCanvasView.drawing)
         }
-        zoomWritingWindowView.syncTool(pkCanvasView.tool)
         syncZoomWindowVisibility(from: viewModel, animated: !pageChanged)
 
         // 3. Sync Top Interactive Overlay & Audio UI
@@ -499,10 +549,14 @@ public final class HybridCanvasContainerView: UIView {
             pageID: page.id,
             animatedTapes: !pageChanged
         )
+        syncAudioProgressObserverRegistration()
+        let resolvedProgress = (activeAudioID == AudioPlayerManager.shared.activeAudioID)
+            ? AudioPlayerManager.shared.progress
+            : audioProgress
         interactiveOverlayView.updateAudioPlaybackUI(
             activeAudioID: activeAudioID,
             isPlaying: isAudioPlaying,
-            progress: audioProgress
+            progress: resolvedProgress
         )
 
         // 4. Sync Study Tape, Laser Pointer & OCR Pen settings
@@ -539,12 +593,19 @@ public final class HybridCanvasContainerView: UIView {
     }
 
     private func syncSearchHighlightRects(from vm: CanvasViewModel, pageID: UUID) {
-        guard vm.searchHighlightPageID == pageID, !vm.activeSearchHighlightRects.isEmpty else {
+        let effectiveRects = (vm.searchHighlightPageID == pageID) ? vm.activeSearchHighlightRects : []
+        if lastSearchHighlightPageID == pageID && lastSearchHighlightRects == effectiveRects {
+            return
+        }
+        lastSearchHighlightPageID = pageID
+        lastSearchHighlightRects = effectiveRects
+
+        guard !effectiveRects.isEmpty else {
             searchHighlightLayer.path = nil
             return
         }
         let combined = UIBezierPath()
-        for rect in vm.activeSearchHighlightRects {
+        for rect in effectiveRects {
             combined.append(UIBezierPath(roundedRect: rect, cornerRadius: 4))
         }
         searchHighlightLayer.frame = pageContentView.bounds
@@ -675,6 +736,9 @@ public final class HybridCanvasContainerView: UIView {
         pkCanvasView.drawingPolicy = vm.allowsFingerDrawing ? .anyInput : .pencilOnly
         tapeDrawingOverlay.isUserInteractionEnabled = isTape
         laserPointerOverlay.isUserInteractionEnabled = isLaser
+        if !isLaser {
+            laserPointerOverlay.clearTrails()
+        }
         scribbleToTextOverlay.isUserInteractionEnabled = isOCRPen
         if !isOCRPen {
             scribbleToTextOverlay.clearPendingStrokes()
@@ -1053,7 +1117,7 @@ public final class HybridCanvasContainerView: UIView {
         case .copyLassoSelection:
             // Trigger native PKCanvasView copy (captures active native PKLassoTool selection onto UIPasteboard)
             pkCanvasView.copy(nil)
-            if let extracted = CanvasClipboardManager.shared.extractCopiedDrawing() {
+            if let extracted = CanvasClipboardManager.shared.extractDrawingFromSystemPasteboard() {
                 CanvasClipboardManager.shared.copyDrawing(extracted)
                 vm.onToastMessage?("已复制选中笔迹（翻页后点粘贴即可跨页复制）")
             } else if !pkCanvasView.drawing.strokes.isEmpty {
@@ -1066,7 +1130,7 @@ public final class HybridCanvasContainerView: UIView {
 
         case .cutLassoSelection:
             pkCanvasView.cut(nil)
-            if let extracted = CanvasClipboardManager.shared.extractCopiedDrawing() {
+            if let extracted = CanvasClipboardManager.shared.extractDrawingFromSystemPasteboard() {
                 CanvasClipboardManager.shared.copyDrawing(extracted)
                 vm.onToastMessage?("已剪切选中笔迹（翻页后点粘贴即可跨页移动）")
             } else {
@@ -1091,6 +1155,19 @@ public final class HybridCanvasContainerView: UIView {
                 merged.strokes.append(contentsOf: shifted.strokes)
                 applyProgrammaticDrawingWithUndo(merged, vm: vm)
                 vm.onToastMessage?("已粘贴 \(shifted.strokes.count) 条笔迹到当前页")
+                HapticFeedbackEngine.shared.toolSelected()
+            } else if let pastedImage = CanvasClipboardManager.shared.extractImageFromSystemPasteboard(),
+                      let pageID = vm.pageID,
+                      let notebookID = vm.notebookID,
+                      let fileName = try? NoteStorageManager.shared.saveImage(
+                          pastedImage,
+                          compressionQuality: 0.90,
+                          preserveAlpha: true,
+                          for: pageID,
+                          in: notebookID
+                      ) {
+                vm.addImageElement(mediaFileName: fileName, naturalSize: pastedImage.size, center: center)
+                vm.onToastMessage?("已从剪贴板粘贴图片")
                 HapticFeedbackEngine.shared.toolSelected()
             } else {
                 pkCanvasView.paste(nil)
@@ -1236,13 +1313,17 @@ public final class HybridCanvasContainerView: UIView {
         if let undoToken = vm.pendingInkUndoToken, undoToken != lastAppliedInkUndoToken {
             lastAppliedInkUndoToken = undoToken
             if pkCanvasView.undoManager?.canUndo == true {
+                isExecutingInkUndoRedo = true
                 pkCanvasView.undoManager?.undo()
+                isExecutingInkUndoRedo = false
             }
         }
         if let redoToken = vm.pendingInkRedoToken, redoToken != lastAppliedInkRedoToken {
             lastAppliedInkRedoToken = redoToken
             if pkCanvasView.undoManager?.canRedo == true {
+                isExecutingInkUndoRedo = true
                 pkCanvasView.undoManager?.redo()
+                isExecutingInkUndoRedo = false
             }
         }
     }
@@ -1550,7 +1631,7 @@ extension HybridCanvasContainerView: PKCanvasViewDelegate, PKToolPickerObserver 
             canvasView.drawing,
             canUndo: canvasView.undoManager?.canUndo ?? false,
             canRedo: canvasView.undoManager?.canRedo ?? false,
-            recordUndoEntry: true
+            recordUndoEntry: !isExecutingInkUndoRedo
         )
     }
 

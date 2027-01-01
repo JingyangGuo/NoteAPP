@@ -429,7 +429,7 @@ private struct BookmarkMiniThumbnailView: View {
                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.8)
         )
         .task(id: page.id) {
-            image = PageThumbnailGenerator.loadOrGenerateThumbnail(for: page, maxDimension: 220)
+            image = await PageThumbnailGenerator.loadOrGenerateThumbnailAsync(for: page, maxDimension: 220)
         }
     }
 }

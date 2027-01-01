@@ -137,6 +137,12 @@ public final class RadialToolPaletteView: UIView {
     public override func layoutSubviews() {
         super.layoutSubviews()
         backdropButton.frame = bounds
+        if isPresented && bounds.width > 10 && bounds.height > 10 {
+            let margin = paletteDiameter * 0.5 + 18
+            let clampedX = max(margin, min(max(margin, bounds.width - margin), wheelContainer.center.x))
+            let clampedY = max(margin, min(max(margin, bounds.height - margin), wheelContainer.center.y))
+            wheelContainer.center = CGPoint(x: clampedX, y: clampedY)
+        }
     }
 
     // MARK: - Present / Dismiss

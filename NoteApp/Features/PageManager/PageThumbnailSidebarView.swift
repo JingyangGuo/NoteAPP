@@ -51,6 +51,7 @@ public struct PageThumbnailSidebarView: View {
     @State private var selectedPageIDs: Set<UUID> = []
     @State private var isConfirmingBatchDelete: Bool = false
     @State private var batchFeedbackBanner: String?
+    @State private var pendingImportPDFAfterSheetDismiss: Bool = false
 
     public init(
         notebook: Notebook,
@@ -212,7 +213,12 @@ public struct PageThumbnailSidebarView: View {
             }
         }
         .background(Color(uiColor: .secondarySystemGroupedBackground))
-        .sheet(item: $activeSheet) { sheet in
+        .sheet(item: $activeSheet, onDismiss: {
+            if pendingImportPDFAfterSheetDismiss {
+                pendingImportPDFAfterSheetDismiss = false
+                onRequestImportPDF?()
+            }
+        }) { sheet in
             switch sheet {
             case .addPage(let anchorIndex):
                 AddPageTemplateSheet(
@@ -222,7 +228,9 @@ public struct PageThumbnailSidebarView: View {
                         selectPage(createdPage)
                         localRefreshToken = UUID()
                     },
-                    onRequestImportPDF: onRequestImportPDF
+                    onRequestImportPDF: onRequestImportPDF != nil ? {
+                        pendingImportPDFAfterSheetDismiss = true
+                    } : nil
                 )
             case .editTemplate(let page):
                 AddPageTemplateSheet(
@@ -532,7 +540,7 @@ public struct PageThumbnailSidebarView: View {
         notebook.updatedAt = now
         try? modelContext.save()
 
-        PageThumbnailGenerator.generateAndSaveThumbnail(for: newPage)
+        PageThumbnailGenerator.generateAndSaveThumbnailInBackground(for: newPage)
         selectPage(newPage)
         localRefreshToken = UUID()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -577,7 +585,7 @@ public struct PageThumbnailSidebarView: View {
         notebook.updatedAt = now
         try? modelContext.save()
 
-        PageThumbnailGenerator.generateAndSaveThumbnail(for: clone)
+        PageThumbnailGenerator.generateAndSaveThumbnailInBackground(for: clone)
         selectPage(clone)
         localRefreshToken = UUID()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -742,7 +750,7 @@ public struct PageThumbnailSidebarView: View {
         try? modelContext.save()
 
         for clone in clones {
-            PageThumbnailGenerator.generateAndSaveThumbnail(for: clone)
+            PageThumbnailGenerator.generateAndSaveThumbnailInBackground(for: clone)
         }
         if let firstClone = clones.first {
             selectPage(firstClone)
@@ -951,7 +959,7 @@ private struct PageThumbnailCardView: View {
             pageActionMenuItems
         }
         .task(id: refreshKey) {
-            thumbnailImage = PageThumbnailGenerator.loadOrGenerateThumbnail(for: page)
+            thumbnailImage = await PageThumbnailGenerator.loadOrGenerateThumbnailAsync(for: page)
         }
     }
 

@@ -60,11 +60,9 @@ public final class CanvasClipboardManager {
         summaryLabel = ""
     }
 
-    /// Reads copied `PKDrawing` strokes from either `CanvasClipboardManager` or native `PKCanvasView` Lasso Copy.
-    public func extractCopiedDrawing() -> PKDrawing? {
-        if case .pkDrawingData(let data) = payload, let drawing = try? PKDrawing(data: data) {
-            return drawing
-        }
+    /// Reads copied `PKDrawing` strokes strictly from the system pasteboard (bypassing cached in-app `payload`).
+    /// Used right after `pkCanvasView.copy(nil)` / `cut(nil)` so newly selected Lasso strokes never return stale cached data.
+    public func extractDrawingFromSystemPasteboard() -> PKDrawing? {
         for type in ["com.apple.drawing", "com.apple.pkdrawing"] {
             if let data = UIPasteboard.general.data(forPasteboardType: type),
                let drawing = try? PKDrawing(data: data),
@@ -73,5 +71,19 @@ public final class CanvasClipboardManager {
             }
         }
         return nil
+    }
+
+    /// Reads copied `PKDrawing` strokes from either `CanvasClipboardManager` or native `PKCanvasView` Lasso Copy.
+    public func extractCopiedDrawing() -> PKDrawing? {
+        if case .pkDrawingData(let data) = payload, let drawing = try? PKDrawing(data: data) {
+            return drawing
+        }
+        return extractDrawingFromSystemPasteboard()
+    }
+
+    /// Reads a pasted `UIImage` from the system pasteboard when no in-app object or PencilKit strokes are stored.
+    public func extractImageFromSystemPasteboard() -> UIImage? {
+        guard UIPasteboard.general.hasImages else { return nil }
+        return UIPasteboard.general.image
     }
 }

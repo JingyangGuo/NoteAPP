@@ -16,6 +16,7 @@ public struct TwoPageSpreadCanvasView: View {
     public let audioProgress: Double
     public let onToggleAudioPlayback: (AudioElement, NotePage) -> Void
     public let onAppendNewPage: () -> Void
+    public var onDropPDFURL: ((URL) -> Void)?
     public let onContainerReady: (HybridCanvasContainerView) -> Void
 
     @State private var pinnedLeftPageID: UUID?
@@ -35,6 +36,7 @@ public struct TwoPageSpreadCanvasView: View {
         audioProgress: Double,
         onToggleAudioPlayback: @escaping (AudioElement, NotePage) -> Void,
         onAppendNewPage: @escaping () -> Void,
+        onDropPDFURL: ((URL) -> Void)? = nil,
         onContainerReady: @escaping (HybridCanvasContainerView) -> Void
     ) {
         self.pages = pages
@@ -45,6 +47,7 @@ public struct TwoPageSpreadCanvasView: View {
         self.audioProgress = audioProgress
         self.onToggleAudioPlayback = onToggleAudioPlayback
         self.onAppendNewPage = onAppendNewPage
+        self.onDropPDFURL = onDropPDFURL
         self.onContainerReady = onContainerReady
     }
 
@@ -56,22 +59,40 @@ public struct TwoPageSpreadCanvasView: View {
         return idx
     }
 
+    private var activePage: NotePage? {
+        pages[safe: activeIndex]
+    }
+
+    private var resolvedPinnedLeftPage: NotePage? {
+        guard let pinnedLeftPageID else { return nil }
+        return pages.first(where: { $0.id == pinnedLeftPageID })
+    }
+
+    /// Ensures the active editing `HybridCanvasRepresentable` ALWAYS matches `activePageID`
+    /// and never duplicates the same page across left & right panes (e.g. on Page 1 or pinned page).
+    private var effectiveEditingSide: SpreadSide {
+        if let pinned = resolvedPinnedLeftPage {
+            return (pinned.id == activePage?.id) ? .left : .right
+        }
+        if activeIndex == 0 {
+            return .left
+        }
+        return activeSide
+    }
+
     private var leftPage: NotePage? {
-        if let pinnedLeftPageID, let pinned = pages.first(where: { $0.id == pinnedLeftPageID }) {
+        if let pinned = resolvedPinnedLeftPage {
             return pinned
         }
-        if activeSide == .left {
-            return pages[safe: activeIndex]
+        if effectiveEditingSide == .left {
+            return activePage
         }
-        return activeIndex > 0 ? pages[safe: activeIndex - 1] : pages.first
+        return pages[safe: activeIndex - 1]
     }
 
     private var rightPage: NotePage? {
-        if activeSide == .right {
-            if let left = leftPage, left.id == pages[safe: activeIndex]?.id {
-                return pages[safe: activeIndex + 1]
-            }
-            return pages[safe: activeIndex]
+        if effectiveEditingSide == .right {
+            return activePage
         }
         return pages[safe: activeIndex + 1]
     }
@@ -107,7 +128,7 @@ public struct TwoPageSpreadCanvasView: View {
                 HStack(spacing: 6) {
                     Text(metrics.shouldStackSpreadVertically ? "上：P\(left.pageIndex + 1)" : "左：第 \(left.pageIndex + 1) 页")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(activeSide == .left ? Color.accentColor : .secondary)
+                        .foregroundStyle(effectiveEditingSide == .left ? Color.accentColor : .secondary)
                         .lineLimit(1)
 
                     Button {
@@ -115,6 +136,12 @@ public struct TwoPageSpreadCanvasView: View {
                             pinnedLeftPageID = nil
                         } else {
                             pinnedLeftPageID = left.id
+                            // If pinning the currently active page on the left, shift focus cleanly to the next page on the right
+                            if left.id == activePage?.id, let next = pages[safe: activeIndex + 1] {
+                                viewModel.flushPendingSavesImmediately()
+                                activeSide = .right
+                                activePageID = next.id
+                            }
                         }
                         HapticFeedbackEngine.shared.toolSelected()
                     } label: {
@@ -169,7 +196,7 @@ public struct TwoPageSpreadCanvasView: View {
             if let right = rightPage {
                 Text(metrics.shouldStackSpreadVertically ? "下：P\(right.pageIndex + 1)" : "右：第 \(right.pageIndex + 1) 页")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(activeSide == .right ? Color.accentColor : .secondary)
+                    .foregroundStyle(effectiveEditingSide == .right ? Color.accentColor : .secondary)
                     .lineLimit(1)
             } else {
                 Button(action: onAppendNewPage) {
@@ -210,7 +237,7 @@ public struct TwoPageSpreadCanvasView: View {
 
     @ViewBuilder
     private func spreadPane(page: NotePage?, side: SpreadSide) -> some View {
-        let isEditingThisSide = (side == activeSide) || (rightPage == nil && side == .left)
+        let isEditingThisSide = (side == effectiveEditingSide)
 
         if let page {
             if isEditingThisSide {
@@ -223,6 +250,7 @@ public struct TwoPageSpreadCanvasView: View {
                     onToggleAudioPlayback: { audioElement in
                         onToggleAudioPlayback(audioElement, page)
                     },
+                    onDropPDFURL: onDropPDFURL,
                     onContainerReady: onContainerReady
                 )
                 .overlay(alignment: .topLeading) {
@@ -237,8 +265,7 @@ public struct TwoPageSpreadCanvasView: View {
                 }
             } else {
                 SpreadReferencePaneView(
-                    page: page,
-                    refreshToken: viewModel.thumbnailRefreshToken
+                    page: page
                 ) {
                     viewModel.flushPendingSavesImmediately()
                     activeSide = side
@@ -277,10 +304,13 @@ public struct TwoPageSpreadCanvasView: View {
 
 private struct SpreadReferencePaneView: View {
     let page: NotePage
-    let refreshToken: UUID
     let onTapActivate: () -> Void
 
     @State private var image: UIImage?
+
+    private var pageRenderSignature: String {
+        "\(page.id.uuidString)-\(page.updatedAt.timeIntervalSinceReferenceDate)-\(page.paperTemplateRaw)-\(page.paperColorRaw)-\(page.customTemplateID ?? "")"
+    }
 
     var body: some View {
         ScrollView([.horizontal, .vertical]) {
@@ -316,8 +346,10 @@ private struct SpreadReferencePaneView: View {
             .buttonStyle(.plain)
             .padding(14)
         }
-        .task(id: "\(page.id.uuidString)-\(refreshToken.uuidString)") {
-            image = PageThumbnailGenerator.loadOrGenerateThumbnail(for: page, maxDimension: 1200)
+        .task(id: pageRenderSignature) {
+            let loaded = await PageThumbnailGenerator.loadOrGenerateThumbnailAsync(for: page, maxDimension: 1200)
+            guard !Task.isCancelled else { return }
+            image = loaded
         }
     }
 }

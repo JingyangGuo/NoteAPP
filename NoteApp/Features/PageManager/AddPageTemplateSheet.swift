@@ -13,6 +13,7 @@ public enum PageInsertionPosition: String, CaseIterable, Identifiable, Sendable 
 public struct AddPageTemplateSheet: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.adaptiveMetrics) private var metrics
 
     public let notebook: Notebook
     public let editingPage: NotePage?
@@ -65,74 +66,143 @@ public struct AddPageTemplateSheet: View {
         } ?? .a4Portrait
     }
 
+    private var usesStackedLayout: Bool {
+        metrics.tier == .compact || metrics.tier == .narrow
+    }
+
     public var body: some View {
         NavigationStack {
-            HStack(spacing: 0) {
-                // Live preview pane
-                VStack(spacing: 16) {
-                    Text("实时预览")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .textCase(.uppercase)
-
-                    PaperTemplatePreviewView(
-                        template: paperTemplate,
-                        paperColor: paperColor,
-                        aspectRatio: pageSize.aspectRatio
-                    )
-                    .frame(maxWidth: 190, maxHeight: 260)
-                    .animation(.easeInOut(duration: 0.2), value: paperTemplate)
-                    .animation(.easeInOut(duration: 0.2), value: paperColor)
-
-                    VStack(spacing: 4) {
-                        Text(paperTemplate.displayName)
-                            .font(.headline)
-                        Text(paperTemplate.subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-
-                    if !isEditingExistingPage, let onRequestImportPDF {
+            Group {
+                if usesStackedLayout {
+                    VStack(spacing: 0) {
+                        compactPreviewBanner
                         Divider()
-                            .padding(.vertical, 6)
-
-                        Button {
-                            dismiss()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                                onRequestImportPDF()
-                            }
-                        } label: {
-                            VStack(spacing: 6) {
-                                Image(systemName: "doc.badge.plus")
-                                    .font(.title2)
-                                Text("导入 PDF 作为页面背景")
-                                    .font(.subheadline.weight(.semibold))
-                                Text("支持多页 PDF 自动拆分")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .padding(.horizontal, 10)
-                            .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
+                        configurationForm
                     }
+                } else {
+                    HStack(spacing: 0) {
+                        sidePreviewPane
+                            .frame(width: 240)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground))
 
-                    Spacer()
+                        Divider()
+
+                        configurationForm
+                    }
                 }
-                .padding(20)
-                .frame(width: 240)
-                .background(Color(uiColor: .secondarySystemGroupedBackground))
+            }
+            .navigationTitle(isEditingExistingPage ? "更改页面模板" : "新增页面")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isEditingExistingPage ? "应用" : "添加页面") {
+                        commitAction()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .adaptiveSheetFrame(idealWidth: 680, idealHeight: 540)
+    }
 
+    private var compactPreviewBanner: some View {
+        HStack(spacing: 14) {
+            PaperTemplatePreviewView(
+                template: paperTemplate,
+                paperColor: paperColor,
+                aspectRatio: pageSize.aspectRatio
+            )
+            .frame(width: 58, height: 78)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(paperTemplate.displayName)
+                    .font(.subheadline.weight(.semibold))
+                Text("\(paperColor.displayName) · \(pageSize.displayName)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if !isEditingExistingPage, let onRequestImportPDF {
+                    Button {
+                        onRequestImportPDF()
+                        dismiss()
+                    } label: {
+                        Label("导入 PDF 页面", systemImage: "doc.badge.plus")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+    }
+
+    private var sidePreviewPane: some View {
+        VStack(spacing: 16) {
+            Text("实时预览")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+
+            PaperTemplatePreviewView(
+                template: paperTemplate,
+                paperColor: paperColor,
+                aspectRatio: pageSize.aspectRatio
+            )
+            .frame(maxWidth: 190, maxHeight: 260)
+            .animation(.easeInOut(duration: 0.2), value: paperTemplate)
+            .animation(.easeInOut(duration: 0.2), value: paperColor)
+
+            VStack(spacing: 4) {
+                Text(paperTemplate.displayName)
+                    .font(.headline)
+                Text(paperTemplate.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+
+            if !isEditingExistingPage, let onRequestImportPDF {
                 Divider()
+                    .padding(.vertical, 6)
 
-                Form {
+                Button {
+                    onRequestImportPDF()
+                    dismiss()
+                } label: {
+                    VStack(spacing: 6) {
+                        Image(systemName: "doc.badge.plus")
+                            .font(.title2)
+                        Text("导入 PDF 作为页面背景")
+                            .font(.subheadline.weight(.semibold))
+                        Text("支持多页 PDF 自动拆分")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .padding(.horizontal, 10)
+                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer()
+        }
+        .padding(20)
+    }
+
+    private var configurationForm: some View {
+        Form {
                     if !isEditingExistingPage {
                         Section("插入位置") {
                             Picker("位置", selection: $insertionPosition) {
@@ -222,13 +292,13 @@ public struct AddPageTemplateSheet: View {
                                 editingPage.paperTemplate = paperTemplate
                                 editingPage.paperColor = paperColor
                                 editingPage.updatedAt = Date()
-                                NoteStorageManager.shared.invalidateThumbnailCache(
+                                NoteStorageManager.shared.deleteThumbnail(
                                     for: editingPage.id,
                                     in: notebook.id,
                                     fileName: editingPage.thumbnailFileName
                                 )
                                 try? modelContext.save()
-                                PageThumbnailGenerator.generateAndSaveThumbnail(for: editingPage)
+                                PageThumbnailGenerator.generateAndSaveThumbnailInBackground(for: editingPage)
                                 onPageUpdated?(editingPage)
                                 dismiss()
                             } label: {
@@ -236,24 +306,8 @@ public struct AddPageTemplateSheet: View {
                             }
                         }
                     }
-                }
-                .formStyle(.grouped)
-            }
-            .navigationTitle(isEditingExistingPage ? "更改页面模板" : "新增页面")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(isEditingExistingPage ? "应用" : "添加页面") {
-                        commitAction()
-                    }
-                    .fontWeight(.semibold)
-                }
-            }
         }
-        .adaptiveSheetFrame(idealWidth: 680, idealHeight: 540)
+        .formStyle(.grouped)
     }
 
     private func commitAction() {
@@ -267,13 +321,13 @@ public struct AddPageTemplateSheet: View {
             editingPage.title = cleanedTitle
             editingPage.updatedAt = now
             notebook.updatedAt = now
-            NoteStorageManager.shared.invalidateThumbnailCache(
+            NoteStorageManager.shared.deleteThumbnail(
                 for: editingPage.id,
                 in: notebook.id,
                 fileName: editingPage.thumbnailFileName
             )
             try? modelContext.save()
-            PageThumbnailGenerator.generateAndSaveThumbnail(for: editingPage)
+            PageThumbnailGenerator.generateAndSaveThumbnailInBackground(for: editingPage)
             onPageUpdated?(editingPage)
             dismiss()
             return
@@ -308,7 +362,7 @@ public struct AddPageTemplateSheet: View {
         notebook.updatedAt = now
 
         try? modelContext.save()
-        PageThumbnailGenerator.generateAndSaveThumbnail(for: newPage)
+        PageThumbnailGenerator.generateAndSaveThumbnailInBackground(for: newPage)
 
         onPageCreated?(newPage)
         dismiss()

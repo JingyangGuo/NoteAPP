@@ -16,6 +16,7 @@ public final class ScribbleToTextOverlayView: UIView {
     private var activeStroke: [CGPoint] = []
     private var isDrawing: Bool = false
     private var recognitionTask: Task<Void, Never>?
+    private var recognitionGeneration: Int = 0
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
@@ -28,7 +29,15 @@ public final class ScribbleToTextOverlayView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            clearPendingStrokes()
+        }
+    }
+
     public func clearPendingStrokes() {
+        recognitionGeneration += 1
         recognitionTask?.cancel()
         recognitionTask = nil
         completedStrokes.removeAll()
@@ -45,6 +54,11 @@ public final class ScribbleToTextOverlayView: UIView {
             activeStroke.removeAll()
             isDrawing = false
             setNeedsDisplay()
+            if !completedStrokes.isEmpty {
+                scheduleRecognitionAfterPause()
+            } else {
+                onStatusChanged?(nil)
+            }
             return
         }
         guard let touch = touches.first else { return }
@@ -52,7 +66,9 @@ public final class ScribbleToTextOverlayView: UIView {
             return
         }
 
+        recognitionGeneration += 1
         recognitionTask?.cancel()
+        recognitionTask = nil
         isDrawing = true
         activeStroke = [touch.preciseLocation(in: self)]
         setNeedsDisplay()
@@ -63,6 +79,11 @@ public final class ScribbleToTextOverlayView: UIView {
             activeStroke.removeAll()
             isDrawing = false
             setNeedsDisplay()
+            if !completedStrokes.isEmpty {
+                scheduleRecognitionAfterPause()
+            } else {
+                onStatusChanged?(nil)
+            }
             return
         }
         guard isDrawing, let touch = touches.first else { return }
@@ -91,14 +112,24 @@ public final class ScribbleToTextOverlayView: UIView {
         isDrawing = false
         activeStroke.removeAll()
         setNeedsDisplay()
+        if !completedStrokes.isEmpty {
+            scheduleRecognitionAfterPause()
+        } else {
+            onStatusChanged?(nil)
+        }
     }
 
     // MARK: - Debounced Offline Vision OCR
 
     private func scheduleRecognitionAfterPause() {
         let snapshotStrokes = completedStrokes
-        guard !snapshotStrokes.isEmpty else { return }
+        guard !snapshotStrokes.isEmpty else {
+            onStatusChanged?(nil)
+            return
+        }
 
+        recognitionGeneration += 1
+        let expectedGen = recognitionGeneration
         recognitionTask?.cancel()
         onStatusChanged?("停笔自动识别中…")
 
@@ -110,6 +141,10 @@ public final class ScribbleToTextOverlayView: UIView {
             guard !Task.isCancelled else { return }
 
             await MainActor.run {
+                guard !Task.isCancelled,
+                      self.recognitionGeneration == expectedGen,
+                      !self.isDrawing else { return }
+
                 self.completedStrokes.removeAll()
                 self.activeStroke.removeAll()
                 self.setNeedsDisplay()

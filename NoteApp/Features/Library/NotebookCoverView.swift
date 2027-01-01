@@ -21,7 +21,10 @@ public struct NotebookCoverView: View {
     public let pageCount: Int
     public let isFavorite: Bool
     public var showsBadges: Bool
+    private let lazyCoverNotebookID: UUID?
+    private let lazyCoverFileName: String?
 
+    @State private var asyncLoadedCoverImage: UIImage?
     @State private var dragStartOffset: CGPoint?
     @State private var isDraggingTitle: Bool = false
     @State private var snappedX: Bool = false
@@ -63,34 +66,50 @@ public struct NotebookCoverView: View {
         self.pageCount = pageCount
         self.isFavorite = isFavorite
         self.showsBadges = showsBadges
+        self.lazyCoverNotebookID = nil
+        self.lazyCoverFileName = nil
     }
 
     public init(notebook: Notebook, showsBadges: Bool = true) {
-        let loadedCover: UIImage? = {
-            guard let fileName = notebook.customCoverImageFileName, !fileName.isEmpty else {
-                return nil
-            }
-            return NoteStorageManager.shared.loadCustomCoverImage(fileName: fileName, in: notebook.id)
+        let coverFileName: String? = {
+            guard let name = notebook.customCoverImageFileName, !name.isEmpty else { return nil }
+            return name
         }()
-        self.init(
-            title: notebook.title,
-            subtitle: notebook.coverSubtitle,
-            badgeSymbol: notebook.coverBadgeSymbol,
-            coverStyle: notebook.coverStyle,
-            primaryColorHex: notebook.coverColorHex,
-            accentColorHex: notebook.coverAccentColorHex,
-            customCoverImage: loadedCover,
-            showTitleOverlayOnCustomImage: notebook.customCoverShowTitleOverlay,
-            customCoverDimOpacity: notebook.customCoverDimOpacity,
-            titleOffsetX: notebook.coverTitleOffsetX,
-            titleOffsetY: notebook.coverTitleOffsetY,
-            isTitleDraggable: false,
-            onTitleOffsetChanged: nil,
-            paperTemplate: notebook.defaultPaperTemplate,
-            pageCount: notebook.pageCount,
-            isFavorite: notebook.isFavorite,
-            showsBadges: showsBadges
-        )
+        // Fast-path zero-I/O memory cache check; disk decoding happens asynchronously in `.task` on cache miss.
+        let memCachedCover: UIImage? = coverFileName.flatMap {
+            NoteStorageManager.shared.cachedCustomCoverImageInMemory(fileName: $0, in: notebook.id)
+        }
+        self.title = notebook.title
+        self.subtitle = notebook.coverSubtitle
+        self.badgeSymbol = notebook.coverBadgeSymbol
+        self.coverStyle = notebook.coverStyle
+        self.primaryColorHex = notebook.coverColorHex
+        self.accentColorHex = notebook.coverAccentColorHex
+        self.customCoverImage = memCachedCover
+        self.showTitleOverlayOnCustomImage = notebook.customCoverShowTitleOverlay
+        self.customCoverDimOpacity = notebook.customCoverDimOpacity
+        self.titleOffsetX = notebook.coverTitleOffsetX
+        self.titleOffsetY = notebook.coverTitleOffsetY
+        self.isTitleDraggable = false
+        self.onTitleOffsetChanged = nil
+        self.paperTemplate = notebook.defaultPaperTemplate
+        self.pageCount = notebook.pageCount
+        self.isFavorite = notebook.isFavorite
+        self.showsBadges = showsBadges
+        self.lazyCoverNotebookID = (memCachedCover == nil && coverFileName != nil) ? notebook.id : nil
+        self.lazyCoverFileName = (memCachedCover == nil) ? coverFileName : nil
+    }
+
+    private var effectiveCustomCoverImage: UIImage? {
+        customCoverImage ?? asyncLoadedCoverImage
+    }
+
+    private var lazyCoverTaskKey: String {
+        let hasDirectImage = (customCoverImage != nil)
+        guard let nbID = lazyCoverNotebookID, let file = lazyCoverFileName else {
+            return "none-\(hasDirectImage)"
+        }
+        return "\(nbID.uuidString)-\(file)-\(hasDirectImage)"
     }
 
     private var primaryColor: Color { Color(hex: primaryColorHex) }
@@ -176,6 +195,7 @@ public struct NotebookCoverView: View {
                         )
                 }
                 .frame(width: max(20, width - pageEdgeThickness), height: height)
+                .coordinateSpace(name: "coverStage")
                 .clipShape(
                     UnevenRoundedRectangle(
                         topLeadingRadius: max(4, cornerRadius * 0.45),
@@ -189,13 +209,28 @@ public struct NotebookCoverView: View {
             }
         }
         .aspectRatio(0.74, contentMode: .fit)
+        .task(id: lazyCoverTaskKey) {
+            guard customCoverImage == nil,
+                  let nbID = lazyCoverNotebookID,
+                  let fileName = lazyCoverFileName else {
+                asyncLoadedCoverImage = nil
+                return
+            }
+            asyncLoadedCoverImage = nil
+            let decoded = await Task.detached(priority: .userInitiated) {
+                NoteStorageManager.shared.loadCustomCoverImage(fileName: fileName, in: nbID)
+            }.value
+            if !Task.isCancelled {
+                asyncLoadedCoverImage = decoded
+            }
+        }
     }
 
     @ViewBuilder
     private func coverSurface(width: CGFloat, height: CGFloat) -> some View {
-        if let customCoverImage {
+        if let activeCustomCover = effectiveCustomCoverImage {
             ZStack(alignment: .leading) {
-                Image(uiImage: customCoverImage)
+                Image(uiImage: activeCustomCover)
                     .resizable()
                     .interpolation(.high)
                     .scaledToFill()
@@ -385,7 +420,7 @@ public struct NotebookCoverView: View {
     @ViewBuilder
     private func coverContentOverlay(width: CGFloat, height: CGFloat) -> some View {
         let isCompact = width < 130
-        let leftInset: CGFloat = (customCoverImage == nil && coverStyle == .classic) ? max(22, width * 0.19) : max(12, width * 0.10)
+        let leftInset: CGFloat = (effectiveCustomCoverImage == nil && coverStyle == .classic) ? max(22, width * 0.19) : max(12, width * 0.10)
         let cleanSubtitle = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSymbol = badgeSymbol.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -403,13 +438,13 @@ public struct NotebookCoverView: View {
                     Spacer()
                     Text("\(pageCount) 页")
                         .font(.system(size: isCompact ? 9 : 11, weight: .semibold, design: .rounded))
-                        .foregroundStyle((customCoverImage != nil ? Color.white : titleTextColor).opacity(0.94))
+                        .foregroundStyle((effectiveCustomCoverImage != nil ? Color.white : titleTextColor).opacity(0.94))
                         .padding(.horizontal, isCompact ? 6 : 8)
                         .padding(.vertical, 3)
                         .background(
                             Capsule()
                                 .fill(
-                                    customCoverImage != nil
+                                    effectiveCustomCoverImage != nil
                                         ? Color.black.opacity(0.42)
                                         : (isLightCover ? Color.black.opacity(0.08) : Color.black.opacity(0.24))
                                 )
@@ -421,7 +456,7 @@ public struct NotebookCoverView: View {
 
             titleBlockView(width: width, height: height, isCompact: isCompact, cleanSubtitle: cleanSubtitle, cleanSymbol: cleanSymbol)
                 .overlay {
-                    if isTitleDraggable && (customCoverImage == nil || showTitleOverlayOnCustomImage) {
+                    if isTitleDraggable && (effectiveCustomCoverImage == nil || showTitleOverlayOnCustomImage) {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(
                                 isDraggingTitle ? Color.white : Color.white.opacity(0.55),
@@ -435,7 +470,7 @@ public struct NotebookCoverView: View {
                     y: CGFloat(titleOffsetY) * height
                 )
                 .gesture(
-                    DragGesture(minimumDistance: 2)
+                    DragGesture(minimumDistance: 2, coordinateSpace: .named("coverStage"))
                         .onChanged { value in
                             guard isTitleDraggable else { return }
                             if dragStartOffset == nil {
@@ -482,7 +517,7 @@ public struct NotebookCoverView: View {
         cleanSubtitle: String,
         cleanSymbol: String
     ) -> some View {
-            if customCoverImage != nil {
+            if effectiveCustomCoverImage != nil {
                 if showTitleOverlayOnCustomImage {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {

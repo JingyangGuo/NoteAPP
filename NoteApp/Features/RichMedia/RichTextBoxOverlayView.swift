@@ -89,19 +89,37 @@ public final class RichTextEditorController {
     public var onAttributedTextChanged: ((NSAttributedString) -> Void)?
     public var onTapLink: ((URL) -> Void)?
 
+    private static let numberedListRegex = try? NSRegularExpression(pattern: #"^\d+\.\s+"#)
+
     public init() {}
+
+    /// Safely clamps an `NSRange` (handling `NSNotFound` or transient IME/Scribble out-of-bounds ranges)
+    /// so `NSString.paragraphRange(for:)` and `NSTextStorage` mutations can never raise `NSRangeException`.
+    private func clampedRange(_ range: NSRange, maxLength: Int) -> NSRange {
+        let safeMax = max(0, maxLength)
+        guard range.location != NSNotFound else {
+            return NSRange(location: safeMax, length: 0)
+        }
+        let loc = max(0, min(safeMax, range.location))
+        let len = max(0, min(safeMax - loc, range.length))
+        return NSRange(location: loc, length: len)
+    }
 
     // MARK: - Selection Inspection
 
     public func syncToolbarStateFromSelection() {
         guard let textView else { return }
         let storage = textView.textStorage
-        let sel = textView.selectedRange
+        let sel = clampedRange(textView.selectedRange, maxLength: storage.length)
 
+        let nextSelectedPlain: String
         if sel.length > 0 && sel.location + sel.length <= storage.length {
-            selectedPlainText = (storage.string as NSString).substring(with: sel)
+            nextSelectedPlain = (storage.string as NSString).substring(with: sel)
         } else {
-            selectedPlainText = ""
+            nextSelectedPlain = ""
+        }
+        if selectedPlainText != nextSelectedPlain {
+            selectedPlainText = nextSelectedPlain
         }
 
         let attrs: [NSAttributedString.Key: Any]
@@ -116,36 +134,41 @@ public final class RichTextEditorController {
         }
 
         if let font = attrs[.font] as? UIFont {
-            fontSize = max(12, min(48, round(font.pointSize)))
-            fontFamily = RichTextFontFamily.detect(from: font)
+            let nextSize = max(12, min(48, round(font.pointSize)))
+            if fontSize != nextSize { fontSize = nextSize }
+            let nextFamily = RichTextFontFamily.detect(from: font)
+            if fontFamily != nextFamily { fontFamily = nextFamily }
             let traits = font.fontDescriptor.symbolicTraits
-            isBold = traits.contains(.traitBold)
-            isItalic = traits.contains(.traitItalic)
+            let nextBold = traits.contains(.traitBold)
+            if isBold != nextBold { isBold = nextBold }
+            let nextItalic = traits.contains(.traitItalic)
+            if isItalic != nextItalic { isItalic = nextItalic }
         }
 
-        let underlineRaw = (attrs[.underlineStyle] as? Int) ?? 0
-        isUnderline = underlineRaw != 0
+        let nextUnderline = ((attrs[.underlineStyle] as? Int) ?? 0) != 0
+        if isUnderline != nextUnderline { isUnderline = nextUnderline }
 
-        let strikeRaw = (attrs[.strikethroughStyle] as? Int) ?? 0
-        isStrikethrough = strikeRaw != 0
+        let nextStrike = ((attrs[.strikethroughStyle] as? Int) ?? 0) != 0
+        if isStrikethrough != nextStrike { isStrikethrough = nextStrike }
 
         if let fg = attrs[.foregroundColor] as? UIColor {
-            textColorHex = fg.toHexString()
+            let nextHex = fg.toHexString()
+            if textColorHex != nextHex { textColorHex = nextHex }
         }
 
-        if let bg = attrs[.backgroundColor] as? UIColor, bg != .clear {
-            highlightColorHex = bg.toHexString()
-        } else {
-            highlightColorHex = nil
-        }
+        let nextHighlight: String? = {
+            if let bg = attrs[.backgroundColor] as? UIColor, bg != .clear {
+                return bg.toHexString()
+            }
+            return nil
+        }()
+        if highlightColorHex != nextHighlight { highlightColorHex = nextHighlight }
 
-        if let paragraph = attrs[.paragraphStyle] as? NSParagraphStyle {
-            textAlignment = paragraph.alignment
-        } else {
-            textAlignment = .left
-        }
+        let nextAlignment: NSTextAlignment = (attrs[.paragraphStyle] as? NSParagraphStyle)?.alignment ?? .left
+        if textAlignment != nextAlignment { textAlignment = nextAlignment }
 
-        hasLinkAtSelection = (attrs[.link] != nil)
+        let nextHasLink = (attrs[.link] != nil)
+        if hasLinkAtSelection != nextHasLink { hasLinkAtSelection = nextHasLink }
     }
 
     // MARK: - Font, Size & Traits
@@ -200,10 +223,10 @@ public final class RichTextEditorController {
 
     private func applyFontTransformation(_ transform: (UIFont) -> UIFont) {
         guard let textView else { return }
-        let range = textView.selectedRange
+        let storage = textView.textStorage
+        let range = clampedRange(textView.selectedRange, maxLength: storage.length)
 
         if range.length > 0 {
-            let storage = textView.textStorage
             storage.beginEditing()
             storage.enumerateAttribute(.font, in: range, options: []) { value, subRange, _ in
                 let baseFont = (value as? UIFont) ?? fontFamily.makeFont(size: fontSize)
@@ -250,10 +273,10 @@ public final class RichTextEditorController {
 
     private func applyAttribute(_ key: NSAttributedString.Key, value: Any?) {
         guard let textView else { return }
-        let range = textView.selectedRange
+        let storage = textView.textStorage
+        let range = clampedRange(textView.selectedRange, maxLength: storage.length)
 
         if range.length > 0 {
-            let storage = textView.textStorage
             storage.beginEditing()
             if let value {
                 storage.addAttribute(key, value: value, range: range)
@@ -281,7 +304,8 @@ public final class RichTextEditorController {
         textAlignment = alignment
         let storage = textView.textStorage
         let nsString = storage.string as NSString
-        let targetRange = nsString.paragraphRange(for: textView.selectedRange)
+        let safeSel = clampedRange(textView.selectedRange, maxLength: nsString.length)
+        let targetRange = nsString.paragraphRange(for: safeSel)
 
         if targetRange.length > 0 {
             storage.beginEditing()
@@ -315,7 +339,7 @@ public final class RichTextEditorController {
     private func toggleList(numbered: Bool) {
         guard let textView else { return }
         let storage = textView.textStorage
-        let originalSelection = textView.selectedRange
+        let originalSelection = clampedRange(textView.selectedRange, maxLength: storage.length)
 
         if storage.length == 0 {
             let prefix = numbered ? "1. " : "• "
@@ -337,14 +361,16 @@ public final class RichTextEditorController {
         while cursor < upperBound {
             let lineRange = nsText.paragraphRange(for: NSRange(location: cursor, length: 0))
             lineRanges.append(lineRange)
-            cursor = lineRange.location + lineRange.length
+            let nextCursor = lineRange.location + lineRange.length
+            if nextCursor <= cursor { break }
+            cursor = nextCursor
         }
         if lineRanges.isEmpty {
             lineRanges.append(paragraphBounds)
         }
 
         let bulletPrefix = "• "
-        let numberRegex = try? NSRegularExpression(pattern: #"^\d+\.\s+"#)
+        let numberRegex = Self.numberedListRegex
 
         // Determine if all lines already match the requested list style (if so, strip prefixes)
         let allAlreadyMatch = lineRanges.allSatisfy { range in
@@ -435,7 +461,7 @@ public final class RichTextEditorController {
             : displayText
 
         let storage = textView.textStorage
-        let sel = textView.selectedRange
+        let sel = clampedRange(textView.selectedRange, maxLength: storage.length)
 
         var linkAttrs = textView.typingAttributes
         if sel.length > 0 && sel.location < storage.length {
@@ -471,14 +497,14 @@ public final class RichTextEditorController {
     public func removeHyperlink() {
         guard let textView else { return }
         let storage = textView.textStorage
-        var targetRange = textView.selectedRange
+        guard storage.length > 0 else { return }
+        var targetRange = clampedRange(textView.selectedRange, maxLength: storage.length)
 
         if targetRange.length == 0 {
             let probe = max(0, min(storage.length - 1, targetRange.location > 0 ? targetRange.location - 1 : 0))
-            guard storage.length > 0 else { return }
             var effective = NSRange(location: 0, length: 0)
             if storage.attribute(.link, at: probe, effectiveRange: &effective) != nil {
-                targetRange = effective
+                targetRange = clampedRange(effective, maxLength: storage.length)
             } else {
                 return
             }
@@ -552,10 +578,10 @@ public struct RichTextUITextViewRepresentable: UIViewRepresentable {
         }
 
         controller.textView = textView
-        controller.syncToolbarStateFromSelection()
 
-        if autoFocus {
-            DispatchQueue.main.async {
+        Task { @MainActor in
+            controller.syncToolbarStateFromSelection()
+            if autoFocus, textView.window != nil {
                 textView.becomeFirstResponder()
                 let end = textView.textStorage.length
                 textView.selectedRange = NSRange(location: end, length: 0)

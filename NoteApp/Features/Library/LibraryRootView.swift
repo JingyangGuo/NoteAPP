@@ -82,7 +82,6 @@ public struct LibraryRootView: View {
     public let onOpenNotebook: (Notebook, NotePage?) -> Void
 
     @State private var auth = AuthManager.shared
-    @State private var focusStore = StudyFocusStore.shared
     @State private var selectedSection: LibrarySection = .allDocuments
     @State private var searchText: String = ""
     @State private var sortOption: LibrarySortOption = .updatedDescending
@@ -116,7 +115,7 @@ public struct LibraryRootView: View {
     private var allBookmarkedItems: [GlobalBookmarkItem] {
         var result: [GlobalBookmarkItem] = []
         for nb in activeNotebooks {
-            for page in nb.sortedPages where page.isBookmarked {
+            for page in nb.pages where page.deletedAt == nil && page.isBookmarked {
                 result.append(GlobalBookmarkItem(notebook: nb, page: page))
             }
         }
@@ -140,24 +139,37 @@ public struct LibraryRootView: View {
     private var trashBadgeCount: Int {
         let fCount = allFolders.filter { $0.deletedAt != nil && ($0.parentFolder == nil || $0.parentFolder?.deletedAt == nil) }.count
         let nCount = allNotebooks.filter { $0.deletedAt != nil && ($0.folder == nil || $0.folder?.deletedAt == nil) }.count
-        let pCount = activeNotebooks.reduce(0) { $0 + $1.trashedPages.count }
+        let pCount = activeNotebooks.reduce(0) { sum, nb in
+            sum + nb.pages.reduce(0) { $0 + ($1.deletedAt != nil ? 1 : 0) }
+        }
         return fCount + nCount + pCount
     }
 
-    private var allUniqueTags: [String] {
-        var counts: [String: Int] = [:]
+    /// Computes unique tags AND the exact number of matching active notebooks in a single O(N * P) pass
+    /// (avoiding O(T * N * P log P) `sortedPages` sorting inside the sidebar `ForEach`).
+    private var tagNotebookSummaries: [(tag: String, notebookCount: Int)] {
+        var notebookCountsByTag: [String: Int] = [:]
         for nb in activeNotebooks {
-            for tag in nb.tags { counts[tag, default: 0] += 1 }
-            for page in nb.sortedPages {
-                for tag in page.tags { counts[tag, default: 0] += 1 }
+            var notebookTagSet = Set(nb.tags)
+            for page in nb.pages where page.deletedAt == nil && !page.tagsCSV.isEmpty {
+                notebookTagSet.formUnion(page.tags)
+            }
+            for tag in notebookTagSet {
+                notebookCountsByTag[tag, default: 0] += 1
             }
         }
-        return counts.keys.sorted { lhs, rhs in
-            let lc = counts[lhs, default: 0]
-            let rc = counts[rhs, default: 0]
-            if lc != rc { return lc > rc }
-            return lhs.localizedStandardCompare(rhs) == .orderedAscending
-        }
+        return notebookCountsByTag
+            .map { (tag: $0.key, notebookCount: $0.value) }
+            .sorted { lhs, rhs in
+                if lhs.notebookCount != rhs.notebookCount {
+                    return lhs.notebookCount > rhs.notebookCount
+                }
+                return lhs.tag.localizedStandardCompare(rhs.tag) == .orderedAscending
+            }
+    }
+
+    private var allUniqueTags: [String] {
+        tagNotebookSummaries.map(\.tag)
     }
 
     private var rootFolders: [NoteFolder] {
@@ -215,7 +227,8 @@ public struct LibraryRootView: View {
             base = []
         case .tag(let selectedTag):
             base = activeNotebooks.filter { nb in
-                nb.tags.contains(selectedTag) || nb.sortedPages.contains(where: { $0.tags.contains(selectedTag) })
+                nb.tags.contains(selectedTag)
+                    || nb.pages.contains(where: { $0.deletedAt == nil && $0.tags.contains(selectedTag) })
             }
         case .folder(let id):
             if let folder = activeFolders.first(where: { $0.id == id }) {
@@ -230,10 +243,13 @@ public struct LibraryRootView: View {
             : base.filter { nb in
                 nb.title.localizedCaseInsensitiveContains(query)
                     || nb.tags.contains(where: { $0.localizedCaseInsensitiveContains(query) })
-                    || nb.sortedPages.contains(where: {
-                        $0.title.localizedCaseInsensitiveContains(query)
-                            || $0.tags.contains(where: { $0.localizedCaseInsensitiveContains(query) })
-                            || $0.recognizedTextIndex.localizedCaseInsensitiveContains(query)
+                    || nb.pages.contains(where: {
+                        $0.deletedAt == nil && (
+                            $0.title.localizedCaseInsensitiveContains(query)
+                                || ($0.isBookmarked && $0.bookmarkLabel.localizedCaseInsensitiveContains(query))
+                                || $0.tags.contains(where: { $0.localizedCaseInsensitiveContains(query) })
+                                || $0.recognizedTextIndex.localizedCaseInsensitiveContains(query)
+                        )
                     })
             }
 
@@ -411,12 +427,9 @@ public struct LibraryRootView: View {
                     badge: allBookmarkedItems.count,
                     section: .bookmarks
                 )
-                sidebarSmartRow(
-                    title: focusStore.isTimerRunning ? "学习与专注 · \(focusStore.formattedRemainingTime)" : "学习与专注",
-                    symbol: "timer",
-                    tint: .purple,
-                    badge: focusStore.todayFocusMinutes(),
-                    section: .studyCenter
+                StudyCenterSidebarRow(
+                    isSelected: selectedSection == .studyCenter,
+                    onSelect: { selectedSection = .studyCenter }
                 )
                 sidebarSmartRow(
                     title: "最近打开",
@@ -434,17 +447,16 @@ public struct LibraryRootView: View {
                 )
             }
 
-            if !allUniqueTags.isEmpty {
+            let tagSummaries = tagNotebookSummaries
+            if !tagSummaries.isEmpty {
                 Section("标签筛选") {
-                    ForEach(allUniqueTags, id: \.self) { tagName in
+                    ForEach(tagSummaries, id: \.tag) { item in
                         sidebarSmartRow(
-                            title: "#\(tagName)",
+                            title: "#\(item.tag)",
                             symbol: "tag.fill",
                             tint: .indigo,
-                            badge: activeNotebooks.filter { nb in
-                                nb.tags.contains(tagName) || nb.sortedPages.contains(where: { $0.tags.contains(tagName) })
-                            }.count,
-                            section: .tag(tagName)
+                            badge: item.notebookCount,
+                            section: .tag(item.tag)
                         )
                     }
                 }
@@ -1340,7 +1352,7 @@ public struct LibraryRootView: View {
         modelContext.insert(firstPage)
         try? modelContext.save()
 
-        PageThumbnailGenerator.generateAndSaveThumbnail(for: firstPage)
+        PageThumbnailGenerator.generateAndSaveThumbnailInBackground(for: firstPage)
         HapticFeedbackEngine.shared.toolSelected()
         refreshStorageSize()
         openNotebook(quickNotebook, page: firstPage)
@@ -1371,24 +1383,7 @@ public struct LibraryRootView: View {
         clone.tagsCSV = source.tagsCSV
         modelContext.insert(clone)
 
-        // Clone custom cover image if present
-        if let coverFile = source.customCoverImageFileName, !coverFile.isEmpty {
-            let srcCover = NoteStorageManager.shared.notebookCoverURL(fileName: coverFile, in: source.id)
-            let dstCover = NoteStorageManager.shared.notebookCoverURL(fileName: coverFile, in: clone.id)
-            if FileManager.default.fileExists(atPath: srcCover.path) {
-                try? FileManager.default.createDirectory(at: dstCover.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? FileManager.default.copyItem(at: srcCover, to: dstCover)
-            }
-        }
-
-        // Clone notebook-level PDFs directory if present
-        let sourcePDFDir = NoteStorageManager.shared.notebookPDFDirectory(notebookID: source.id)
-        let targetPDFDir = NoteStorageManager.shared.notebookPDFDirectory(notebookID: clone.id)
-        if FileManager.default.fileExists(atPath: sourcePDFDir.path) {
-            try? FileManager.default.createDirectory(at: targetPDFDir.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? FileManager.default.copyItem(at: sourcePDFDir, to: targetPDFDir)
-        }
-
+        var pageIDMapping: [(sourcePageID: UUID, targetPageID: UUID)] = []
         for page in source.sortedPages {
             let newPage = NotePage(
                 pageIndex: page.pageIndex,
@@ -1413,14 +1408,15 @@ public struct LibraryRootView: View {
             newPage.bookmarkColorHex = page.bookmarkColorHex
             newPage.bookmarkedAt = page.bookmarkedAt
             modelContext.insert(newPage)
-
-            let srcPageDir = NoteStorageManager.shared.pageDirectory(pageID: page.id, in: source.id)
-            let dstPageDir = NoteStorageManager.shared.pageDirectory(pageID: newPage.id, in: clone.id)
-            if FileManager.default.fileExists(atPath: srcPageDir.path) {
-                try? FileManager.default.createDirectory(at: dstPageDir.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? FileManager.default.copyItem(at: srcPageDir, to: dstPageDir)
-            }
+            pageIDMapping.append((sourcePageID: page.id, targetPageID: newPage.id))
         }
+
+        NoteStorageManager.shared.duplicateNotebookStorage(
+            from: source.id,
+            to: clone.id,
+            pageIDMapping: pageIDMapping,
+            customCoverFileName: source.customCoverImageFileName
+        )
 
         try? modelContext.save()
         refreshStorageSize()
@@ -1448,6 +1444,52 @@ public struct LibraryRootView: View {
                 storageSummaryText = formatted
             }
         }
+    }
+}
+
+// MARK: - Isolated Study Center Sidebar Row (Prevents 1Hz Pomodoro Ticks from Re-Rendering Bookshelf)
+
+private struct StudyCenterSidebarRow: View {
+    let isSelected: Bool
+    let onSelect: () -> Void
+
+    @State private var focusStore = StudyFocusStore.shared
+
+    var body: some View {
+        let todayMinutes = focusStore.todayFocusMinutes()
+        Button(action: onSelect) {
+            HStack(spacing: 10) {
+                Image(systemName: "timer")
+                    .font(.body)
+                    .foregroundStyle(isSelected ? .white : .purple)
+                    .frame(width: 22)
+                Text(focusStore.isTimerRunning ? "学习与专注 · \(focusStore.formattedRemainingTime)" : "学习与专注")
+                    .font(.body.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? .white : .primary)
+                    .lineLimit(1)
+                Spacer()
+                if todayMinutes > 0 {
+                    Text("\(todayMinutes)")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(isSelected ? .white.opacity(0.9) : .secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule()
+                                .fill(isSelected ? Color.white.opacity(0.22) : Color.secondary.opacity(0.14))
+                        )
+                }
+            }
+            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isSelected ? Color.accentColor : Color.clear)
+                .padding(.horizontal, 4)
+        )
     }
 }
 

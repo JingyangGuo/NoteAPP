@@ -91,6 +91,13 @@ public struct PDFExportResult: Sendable {
     }
 }
 
+private struct PDFExportPageDescriptor: Sendable {
+    let snapshot: PageThumbnailSnapshot
+    let isBookmarked: Bool
+    let resolvedBookmarkTitle: String
+    let pageIndex: Int
+}
+
 /// Multi-layer high-resolution PDF exporter (#10 导出标准高清 PDF).
 /// Composites vector paper templates / original PDF backgrounds, high-DPI `PKDrawing` ink,
 /// top-layer interactive objects (`ImageElement`, `RichTextElement`, `AudioElement`, `StudyTapeItem`),
@@ -120,17 +127,66 @@ public enum PDFExportService {
         options: PDFExportOptions,
         storage: NoteStorageManager = .shared
     ) throws -> PDFExportResult {
-        var exportItems: [(page: NotePage, snapshot: PageThumbnailSnapshot)] = []
-        for page in pages {
+        let descriptors = extractDescriptors(from: pages)
+        return try renderPDFDocument(
+            notebookTitle: notebook.title,
+            items: descriptors,
+            options: options,
+            storage: storage
+        )
+    }
+
+    /// Off-main-thread high-DPI PDF exporter with per-page `autoreleasepool` and per-export PDF caching
+    /// so large 3x exports never freeze the UI or trigger iPadOS Jetsam memory spikes.
+    @MainActor
+    public static func exportNotebookAsync(
+        notebook: Notebook,
+        pages: [NotePage],
+        options: PDFExportOptions,
+        storage: NoteStorageManager = .shared
+    ) async throws -> PDFExportResult {
+        let title = notebook.title
+        let descriptors = extractDescriptors(from: pages)
+        return try await Task.detached(priority: .userInitiated) {
+            try renderPDFDocument(
+                notebookTitle: title,
+                items: descriptors,
+                options: options,
+                storage: storage
+            )
+        }.value
+    }
+
+    @MainActor
+    private static func extractDescriptors(from pages: [NotePage]) -> [PDFExportPageDescriptor] {
+        var result: [PDFExportPageDescriptor] = []
+        result.reserveCapacity(pages.count)
+        for page in pages where page.deletedAt == nil {
             if let snap = PageThumbnailSnapshot(page: page) {
-                exportItems.append((page: page, snapshot: snap))
+                result.append(
+                    PDFExportPageDescriptor(
+                        snapshot: snap,
+                        isBookmarked: page.isBookmarked,
+                        resolvedBookmarkTitle: page.resolvedBookmarkTitle,
+                        pageIndex: page.pageIndex
+                    )
+                )
             }
         }
+        return result
+    }
+
+    private static func renderPDFDocument(
+        notebookTitle: String,
+        items exportItems: [PDFExportPageDescriptor],
+        options: PDFExportOptions,
+        storage: NoteStorageManager
+    ) throws -> PDFExportResult {
         guard !exportItems.isEmpty else {
             throw NoteStorageError.invalidSourceFile(URL(fileURLWithPath: "EmptyNotebook"))
         }
 
-        let sanitizedTitle = notebook.title
+        let sanitizedTitle = notebookTitle
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
             .replacingOccurrences(of: "\\", with: "-")
@@ -145,7 +201,7 @@ public enum PDFExportService {
 
         let metadata: [String: Any] = [
             kCGPDFContextCreator as String: "NoteApp for iPadOS",
-            kCGPDFContextTitle as String: notebook.title
+            kCGPDFContextTitle as String: notebookTitle
         ]
         let format = UIGraphicsPDFRendererFormat()
         format.documentInfo = metadata
@@ -154,86 +210,98 @@ public enum PDFExportService {
         let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: firstSize), format: format)
         let totalExported = exportItems.count
 
+        // Reuse task-local uncached PDFDocument handles across all pages in this export (O(1) parse per PDF)
+        var loadedPDFCache: [String: PDFDocument] = [:]
+
         try renderer.writePDF(to: outputURL) { pdfContext in
             for (exportIdx, item) in exportItems.enumerated() {
-                let snapshot = item.snapshot
-                let pageRect = CGRect(origin: .zero, size: snapshot.pageSize)
-                pdfContext.beginPage(withBounds: pageRect, pageInfo: [:])
-                let ctx = pdfContext.cgContext
+                autoreleasepool {
+                    let snapshot = item.snapshot
+                    let pageRect = CGRect(origin: .zero, size: snapshot.pageSize)
+                    pdfContext.beginPage(withBounds: pageRect, pageInfo: [:])
+                    let ctx = pdfContext.cgContext
 
-                let pdfDoc: PDFDocument? = snapshot.pdfBackgroundFileName.flatMap {
-                    storage.loadPDFDocument(fileName: $0, in: snapshot.notebookID)
-                }
+                    let pdfDoc: PDFDocument? = {
+                        guard let pdfName = snapshot.pdfBackgroundFileName else { return nil }
+                        let cacheKey = "\(snapshot.notebookID.uuidString)/\(pdfName)"
+                        if let cached = loadedPDFCache[cacheKey] {
+                            return cached
+                        }
+                        let loaded = storage.loadUncachedPDFDocument(fileName: pdfName, in: snapshot.notebookID)
+                        if let loaded { loadedPDFCache[cacheKey] = loaded }
+                        return loaded
+                    }()
 
-                // 1. Vector paper template / custom template / imported PDF background (or clean white page)
-                if options.includePaperTemplate {
-                    PaperTemplateRenderer.drawPageBackground(
-                        in: ctx,
-                        rect: pageRect,
-                        template: snapshot.paperTemplate,
-                        paperColor: snapshot.paperColor,
-                        pdfDocument: pdfDoc,
-                        pdfPageIndex: snapshot.pdfBackgroundPageIndex,
-                        customTemplateID: snapshot.customTemplateID
+                    // 1. Vector paper template / custom template / imported PDF background (or clean white page)
+                    if options.includePaperTemplate {
+                        PaperTemplateRenderer.drawPageBackground(
+                            in: ctx,
+                            rect: pageRect,
+                            template: snapshot.paperTemplate,
+                            paperColor: snapshot.paperColor,
+                            pdfDocument: pdfDoc,
+                            pdfPageIndex: snapshot.pdfBackgroundPageIndex,
+                            customTemplateID: snapshot.customTemplateID
+                        )
+                    } else {
+                        ctx.setFillColor(UIColor.white.cgColor)
+                        ctx.fill(pageRect)
+                    }
+
+                    // 2. High-DPI PencilKit ink layer
+                    let drawing = storage.loadDrawing(
+                        for: snapshot.pageID,
+                        in: snapshot.notebookID,
+                        fileName: snapshot.drawingFileName
                     )
-                } else {
-                    ctx.setFillColor(UIColor.white.cgColor)
-                    ctx.fill(pageRect)
-                }
-
-                // 2. High-DPI PencilKit ink layer
-                let drawing = storage.loadDrawing(
-                    for: snapshot.pageID,
-                    in: snapshot.notebookID,
-                    fileName: snapshot.drawingFileName
-                )
-                if !drawing.strokes.isEmpty {
-                    let isDarkBackground = options.includePaperTemplate
-                        && snapshot.paperColor.isDark
-                        && pdfDoc == nil
-                        && snapshot.customTemplateID == nil
-                    let inkStyle: UIUserInterfaceStyle = isDarkBackground ? .dark : .light
-                    let traits = UITraitCollection(userInterfaceStyle: inkStyle)
-                    var inkImage: UIImage?
-                    traits.performAsCurrent {
-                        inkImage = drawing.image(from: pageRect, scale: options.quality.inkRenderScale)
-                    }
-                    if let inkImage {
-                        UIGraphicsPushContext(ctx)
-                        inkImage.draw(in: pageRect)
-                        UIGraphicsPopContext()
-                    }
-                }
-
-                // 3. Top-layer interactive overlay elements in exact Z-order
-                var overlay = storage.loadOverlayState(
-                    for: snapshot.pageID,
-                    in: snapshot.notebookID,
-                    fileName: snapshot.elementsFileName
-                )
-                switch options.tapeMode {
-                case .asCurrentlyDisplayed:
-                    break
-                case .allOpaque:
-                    overlay.setAllTapesRevealed(false)
-                case .hideAllTapes:
-                    overlay.tapes = []
-                }
-
-                renderOverlayElementsForPDF(overlay, snapshot: snapshot, storage: storage, in: ctx)
-
-                // 4. Optional clean page number footer
-                if options.includePageNumbersFooter {
-                    drawPageNumberFooter(
-                        pageNumber: exportIdx + 1,
-                        totalPages: totalExported,
-                        isDarkBackground: options.includePaperTemplate
+                    if !drawing.strokes.isEmpty {
+                        let isDarkBackground = options.includePaperTemplate
                             && snapshot.paperColor.isDark
                             && pdfDoc == nil
-                            && snapshot.customTemplateID == nil,
-                        in: pageRect,
-                        ctx: ctx
+                            && snapshot.customTemplateID == nil
+                        let inkStyle: UIUserInterfaceStyle = isDarkBackground ? .dark : .light
+                        let traits = UITraitCollection(userInterfaceStyle: inkStyle)
+                        var inkImage: UIImage?
+                        traits.performAsCurrent {
+                            inkImage = drawing.image(from: pageRect, scale: options.quality.inkRenderScale)
+                        }
+                        if let inkImage {
+                            UIGraphicsPushContext(ctx)
+                            inkImage.draw(in: pageRect)
+                            UIGraphicsPopContext()
+                        }
+                    }
+
+                    // 3. Top-layer interactive overlay elements in exact Z-order
+                    var overlay = storage.loadOverlayState(
+                        for: snapshot.pageID,
+                        in: snapshot.notebookID,
+                        fileName: snapshot.elementsFileName
                     )
+                    switch options.tapeMode {
+                    case .asCurrentlyDisplayed:
+                        break
+                    case .allOpaque:
+                        overlay.setAllTapesRevealed(false)
+                    case .hideAllTapes:
+                        overlay.tapes = []
+                    }
+
+                    renderOverlayElementsForPDF(overlay, snapshot: snapshot, storage: storage, in: ctx)
+
+                    // 4. Optional clean page number footer
+                    if options.includePageNumbersFooter {
+                        drawPageNumberFooter(
+                            pageNumber: exportIdx + 1,
+                            totalPages: totalExported,
+                            isDarkBackground: options.includePaperTemplate
+                                && snapshot.paperColor.isDark
+                                && pdfDoc == nil
+                                && snapshot.customTemplateID == nil,
+                            in: pageRect,
+                            ctx: ctx
+                        )
+                    }
                 }
             }
         }
@@ -243,7 +311,7 @@ public enum PDFExportService {
         // never overwrites a lazily streamed source file in-place.
         var embeddedBookmarkCount = 0
         if options.embedBookmarkOutline {
-            let bookmarkedEntries = exportItems.enumerated().filter { $0.element.page.isBookmarked }
+            let bookmarkedEntries = exportItems.enumerated().filter { $0.element.isBookmarked }
             if !bookmarkedEntries.isEmpty,
                let rawPDFData = try? Data(contentsOf: outputURL),
                let pdfDocument = PDFDocument(data: rawPDFData) {
@@ -252,7 +320,7 @@ public enum PDFExportService {
                 for (exportIndex, item) in bookmarkedEntries {
                     guard let pdfPage = pdfDocument.page(at: exportIndex) else { continue }
                     let child = PDFOutline()
-                    child.label = "\(item.page.resolvedBookmarkTitle) (P\(item.page.pageIndex + 1))"
+                    child.label = "\(item.resolvedBookmarkTitle) (P\(item.pageIndex + 1))"
                     let topY = pdfPage.bounds(for: .mediaBox).height
                     child.destination = PDFDestination(page: pdfPage, at: CGPoint(x: 0, y: topY))
                     rootOutline.insertChild(child, at: rootOutline.numberOfChildren)
@@ -311,7 +379,6 @@ public enum PDFExportService {
         UIGraphicsPopContext()
     }
 
-    @MainActor
     private static func renderOverlayElementsForPDF(
         _ overlayState: PageOverlayState,
         snapshot: PageThumbnailSnapshot,

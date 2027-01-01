@@ -10,17 +10,19 @@ public enum TrashBinManager {
 
     public static func moveFolderToTrash(_ folder: NoteFolder, in context: ModelContext) {
         let now = Date()
-        markFolderSubtreeDeleted(folder, date: now)
+        var visited: Set<UUID> = []
+        markFolderSubtreeDeleted(folder, date: now, visited: &visited)
         try? context.save()
     }
 
-    private static func markFolderSubtreeDeleted(_ folder: NoteFolder, date: Date) {
+    private static func markFolderSubtreeDeleted(_ folder: NoteFolder, date: Date, visited: inout Set<UUID>) {
+        guard visited.insert(folder.id).inserted else { return }
         folder.deletedAt = date
         for nb in folder.notebooks where nb.deletedAt == nil {
             nb.deletedAt = date
         }
         for child in folder.subfolders where child.deletedAt == nil {
-            markFolderSubtreeDeleted(child, date: date)
+            markFolderSubtreeDeleted(child, date: date, visited: &visited)
         }
     }
 
@@ -33,6 +35,10 @@ public enum TrashBinManager {
         guard let notebook = page.notebook else { return }
         page.deletedAt = Date()
         notebook.reindexPages()
+        let maxValidIdx = max(0, notebook.sortedPages.count - 1)
+        if notebook.lastOpenedPageIndex > maxValidIdx {
+            notebook.lastOpenedPageIndex = maxValidIdx
+        }
         notebook.updatedAt = Date()
         try? context.save()
     }
@@ -44,18 +50,20 @@ public enum TrashBinManager {
             // If parent folder is still trashed, restore this folder cleanly to library root
             folder.parentFolder = nil
         }
-        restoreFolderSubtree(folder)
+        var visited: Set<UUID> = []
+        restoreFolderSubtree(folder, visited: &visited)
         folder.updatedAt = Date()
         try? context.save()
     }
 
-    private static func restoreFolderSubtree(_ folder: NoteFolder) {
+    private static func restoreFolderSubtree(_ folder: NoteFolder, visited: inout Set<UUID>) {
+        guard visited.insert(folder.id).inserted else { return }
         folder.deletedAt = nil
         for nb in folder.notebooks {
             nb.deletedAt = nil
         }
         for child in folder.subfolders {
-            restoreFolderSubtree(child)
+            restoreFolderSubtree(child, visited: &visited)
         }
     }
 
@@ -73,8 +81,8 @@ public enum TrashBinManager {
         if notebook.deletedAt != nil {
             restoreNotebook(notebook, in: context)
         }
-        page.deletedAt = nil
         page.pageIndex = notebook.sortedPages.count
+        page.deletedAt = nil
         notebook.reindexPages()
         notebook.updatedAt = Date()
         try? context.save()
@@ -83,55 +91,70 @@ public enum TrashBinManager {
     // MARK: - Permanent Deletion & Disk Purge
 
     public static func permanentlyDeleteFolder(_ folder: NoteFolder, in context: ModelContext) {
-        let notebookIDs = folder.collectAllDescendantNotebookIDs()
-        NoteStorageManager.shared.deleteFolderStorage(notebookIDs: notebookIDs)
-        context.delete(folder)
+        deleteFolderRecord(folder, in: context)
         try? context.save()
     }
 
     public static func permanentlyDeleteNotebook(_ notebook: Notebook, in context: ModelContext) {
-        NoteStorageManager.shared.deleteNotebookStorage(notebookID: notebook.id)
-        context.delete(notebook)
+        deleteNotebookRecord(notebook, in: context)
         try? context.save()
     }
 
     public static func permanentlyDeletePage(_ page: NotePage, in context: ModelContext) {
+        deletePageRecord(page, in: context)
+        try? context.save()
+    }
+
+    private static func deleteFolderRecord(_ folder: NoteFolder, in context: ModelContext) {
+        let notebookIDs = folder.collectAllDescendantNotebookIDs()
+        NoteStorageManager.shared.deleteFolderStorage(notebookIDs: notebookIDs)
+        context.delete(folder)
+    }
+
+    private static func deleteNotebookRecord(_ notebook: Notebook, in context: ModelContext) {
+        NoteStorageManager.shared.deleteNotebookStorage(notebookID: notebook.id)
+        context.delete(notebook)
+    }
+
+    private static func deletePageRecord(_ page: NotePage, in context: ModelContext) {
         if let notebookID = page.notebook?.id {
             NoteStorageManager.shared.deletePageStorage(pageID: page.id, in: notebookID)
         }
         context.delete(page)
-        try? context.save()
     }
 
     public static func emptyAllTrash(in context: ModelContext) {
         let trashedPages = ((try? context.fetch(FetchDescriptor<NotePage>())) ?? []).filter { $0.deletedAt != nil }
         for page in trashedPages where page.notebook?.deletedAt == nil {
-            permanentlyDeletePage(page, in: context)
+            deletePageRecord(page, in: context)
         }
 
         let trashedNotebooks = ((try? context.fetch(FetchDescriptor<Notebook>())) ?? []).filter { $0.deletedAt != nil }
         for notebook in trashedNotebooks where notebook.folder?.deletedAt == nil {
-            permanentlyDeleteNotebook(notebook, in: context)
+            deleteNotebookRecord(notebook, in: context)
         }
 
         let trashedFolders = ((try? context.fetch(FetchDescriptor<NoteFolder>())) ?? []).filter {
             $0.deletedAt != nil && ($0.parentFolder == nil || $0.parentFolder?.deletedAt == nil)
         }
         for folder in trashedFolders {
-            permanentlyDeleteFolder(folder, in: context)
+            deleteFolderRecord(folder, in: context)
         }
+        try? context.save()
     }
 
     /// Automatically permanently purges trashed items older than 30 days (invoked on app startup).
     public static func purgeExpiredItems(in context: ModelContext) {
         let cutoff = Calendar.current.date(byAdding: .day, value: -retentionDays, to: Date()) ?? Date()
+        var didMutate = false
 
         let expiredPages = ((try? context.fetch(FetchDescriptor<NotePage>())) ?? []).filter {
             if let d = $0.deletedAt { return d < cutoff }
             return false
         }
         for page in expiredPages where page.notebook?.deletedAt == nil {
-            permanentlyDeletePage(page, in: context)
+            deletePageRecord(page, in: context)
+            didMutate = true
         }
 
         let expiredNotebooks = ((try? context.fetch(FetchDescriptor<Notebook>())) ?? []).filter {
@@ -139,7 +162,8 @@ public enum TrashBinManager {
             return false
         }
         for nb in expiredNotebooks where nb.folder?.deletedAt == nil {
-            permanentlyDeleteNotebook(nb, in: context)
+            deleteNotebookRecord(nb, in: context)
+            didMutate = true
         }
 
         let expiredFolders = ((try? context.fetch(FetchDescriptor<NoteFolder>())) ?? []).filter {
@@ -149,7 +173,12 @@ public enum TrashBinManager {
             return false
         }
         for folder in expiredFolders {
-            permanentlyDeleteFolder(folder, in: context)
+            deleteFolderRecord(folder, in: context)
+            didMutate = true
+        }
+
+        if didMutate {
+            try? context.save()
         }
     }
 

@@ -85,8 +85,17 @@ public struct BackupSettingsSheet: View {
                     }
                 }
 
-                Section("历史备份快照（共 \(manager.availableSnapshots.count) 份）") {
-                    if manager.availableSnapshots.isEmpty {
+                Section {
+                    if manager.isRefreshingSnapshots && manager.availableSnapshots.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在扫描备份目录中的历史快照…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+                    } else if manager.availableSnapshots.isEmpty {
                         Text("所选目录下暂无备份快照。点击上方「立即备份全部笔记」生成第一份完整备份。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -126,6 +135,15 @@ public struct BackupSettingsSheet: View {
                                     Label("删除快照", systemImage: "trash")
                                 }
                             }
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("历史备份快照（共 \(manager.availableSnapshots.count) 份）")
+                        if manager.isRefreshingSnapshots {
+                            Spacer()
+                            ProgressView()
+                                .controlSize(.mini)
                         }
                     }
                 }

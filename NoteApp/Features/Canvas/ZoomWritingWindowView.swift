@@ -246,6 +246,7 @@ public final class ZoomWritingWindowView: UIView, PKCanvasViewDelegate {
         zoomPKCanvasView.panGestureRecognizer.isEnabled = false
         zoomPKCanvasView.backgroundColor = .clear
         zoomPKCanvasView.isOpaque = false
+        zoomPKCanvasView.isRulerActive = false
         zoomPKCanvasView.drawingPolicy = .pencilOnly
         zoomPKCanvasView.delegate = self
         stageContentView.addSubview(zoomPKCanvasView)
@@ -439,6 +440,9 @@ public final class ZoomWritingWindowView: UIView, PKCanvasViewDelegate {
 
     public func syncTool(_ tool: PKTool) {
         zoomPKCanvasView.tool = tool
+        if zoomPKCanvasView.isRulerActive {
+            zoomPKCanvasView.isRulerActive = false
+        }
     }
 
     public func syncInputPolicy(allowsFingerDrawing: Bool, isDarkPaper: Bool) {
